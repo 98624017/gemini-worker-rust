@@ -475,14 +475,14 @@ impl ResponseLogSnapshot {
 #[derive(Debug)]
 struct ForwardRequestFailure {
     error: anyhow::Error,
-    admin_entry: AdminLogEntry,
+    admin_entry: Box<AdminLogEntry>,
 }
 
 impl ForwardRequestFailure {
     fn new(error: impl Into<anyhow::Error>, admin_entry: AdminLogEntry) -> Self {
         Self {
             error: error.into(),
-            admin_entry,
+            admin_entry: Box::new(admin_entry),
         }
     }
 }
@@ -896,7 +896,7 @@ async fn image_generations_action(State(state): State<AppState>, request: Reques
             finalize_admin_response(&state, response, admin_entry).await
         }
         Err(failure) => {
-            let mut admin_entry = failure.admin_entry;
+            let mut admin_entry = *failure.admin_entry;
             admin_entry.created_at = created_at;
             admin_entry.method = request_method;
             admin_entry.path = request_path;
@@ -1107,7 +1107,7 @@ async fn model_action(
             finalize_admin_response(&state, response, admin_entry).await
         }
         Err(failure) => {
-            let mut admin_entry = failure.admin_entry;
+            let mut admin_entry = *failure.admin_entry;
             admin_entry.created_at = created_at;
             admin_entry.method = request_method;
             admin_entry.path = request_path;
@@ -1154,10 +1154,10 @@ async fn forward_gemini_request(
 ) -> Result<(Response, AdminLogEntry), ForwardRequestFailure> {
     let content_type_header = parts.headers.get(CONTENT_TYPE).cloned();
     let accept_header = parts.headers.get(ACCEPT).cloned();
-    let request_query = parts.uri.query().map(ToOwned::to_owned);
+    let request_query = parts.uri.query();
     let admin_enabled = state.admin.is_some();
     let mut admin_entry = request_log.base_entry();
-    let output_mode = get_output_mode(request_query.as_deref(), &body);
+    let output_mode = get_output_mode(request_query, &body);
     admin_entry.output_mode = match output_mode {
         OutputMode::Base64 => "base64".to_string(),
         OutputMode::Url => "url".to_string(),
@@ -1172,9 +1172,8 @@ async fn forward_gemini_request(
             return forward_grsai_gemini_request(
                 state,
                 &resolved,
-                request_query.as_deref(),
                 &target_path,
-                body,
+                Request::from_parts(parts, body),
                 output_mode,
                 admin_entry,
                 block_cache_key.as_ref(),
@@ -1195,7 +1194,7 @@ async fn forward_gemini_request(
             let response = handle_aiapidev_response(
                 &resolved,
                 &target_path,
-                request_query.as_deref(),
+                request_query,
                 rewritten_body,
                 output_mode,
                 &state.upstream_client,
@@ -1291,13 +1290,11 @@ async fn forward_gemini_request(
     }
     drop(materialized.replacements);
 
-    let upstream_url =
-        build_upstream_url(&resolved.base_url, &target_path, request_query.as_deref()).map_err(
-            |err| {
-                update_request_cache_hits(&mut admin_entry, &cache_tracking);
-                ForwardRequestFailure::new(err, admin_entry.clone())
-            },
-        )?;
+    let upstream_url = build_upstream_url(&resolved.base_url, &target_path, request_query)
+        .map_err(|err| {
+            update_request_cache_hits(&mut admin_entry, &cache_tracking);
+            ForwardRequestFailure::new(err, admin_entry.clone())
+        })?;
 
     let reader = state
         .blob_runtime
@@ -1380,9 +1377,8 @@ async fn forward_gemini_request(
 async fn forward_grsai_gemini_request(
     state: AppState,
     resolved: &ResolvedUpstream,
-    request_query: Option<&str>,
     target_path: &str,
-    body: Value,
+    request: Request<Value>,
     output_mode: OutputMode,
     mut admin_entry: AdminLogEntry,
     block_cache_key: Option<&UpstreamBlockCacheKey>,
@@ -1391,7 +1387,8 @@ async fn forward_grsai_gemini_request(
         .strip_prefix("/v1beta/models/")
         .and_then(|value| value.strip_suffix(":generateContent"))
         .unwrap_or_default();
-    let params = match crate::grsai::extract_gemini_params(&body, raw_model, request_query) {
+    let query = request.uri().query();
+    let params = match crate::grsai::extract_gemini_params(request.body(), raw_model, query) {
         Ok(params) => params,
         Err(err) if err.http_status == StatusCode::BAD_REQUEST => {
             return Ok(grsai_proxy_error_response(
@@ -2365,48 +2362,71 @@ async fn handle_openai_image_response(
     drop(body_bytes);
     let image_items = extract_openai_image_items(&mut upstream_body)?;
 
-    let upload_started = Instant::now();
-    let mut uploaded = Vec::with_capacity(image_items.len());
+    enum PreparedOpenAiImageItem {
+        Decoded {
+            bytes: bytes::Bytes,
+            mime_type: String,
+        },
+        Url(String),
+    }
+
+    let multi_item = image_items.len() > 1;
+    let mut prepared_items = Vec::with_capacity(image_items.len());
     for image_item in image_items {
         match image_item {
             OpenAiImageItem::B64Json(base64_image) => {
-                let mime_type = crate::upload::validate_base64_image(&base64_image)
-                    .map_err(|err| {
+                let (bytes, detected_mime_type) =
+                    crate::upload::decode_base64_image_in_place(base64_image).map_err(|err| {
                         StructuredProxyError::new(
                             MSG_DECODE_UPSTREAM_B64_FAILED,
                             "decode_b64_json",
                             "invalid_base64",
                             err.to_string(),
                         )
-                    })?
-                    .unwrap_or("image/png");
-                let upload_result = uploader
-                    .upload_owned_base64(base64_image, mime_type)
-                    .await?;
-                let final_url = build_openai_image_output_url(
-                    config,
-                    &upload_result.provider,
-                    &upload_result.url,
-                );
-                uploaded.push(crate::openai_image::UploadedImage { url: final_url });
+                    })?;
+                prepared_items.push(PreparedOpenAiImageItem::Decoded {
+                    bytes,
+                    mime_type: detected_mime_type.unwrap_or("image/png").to_string(),
+                });
+                if multi_item {
+                    tokio::task::yield_now().await;
+                }
             }
             OpenAiImageItem::DataUrl {
                 mime_type,
                 data_base64,
             } => {
-                let detected_mime_type = crate::upload::validate_base64_image(&data_base64)
-                    .map_err(|err| {
+                let (bytes, detected_mime_type) =
+                    crate::upload::decode_base64_image_in_place(data_base64).map_err(|err| {
                         StructuredProxyError::new(
                             MSG_DECODE_UPSTREAM_B64_FAILED,
                             "decode_data_url",
                             "invalid_base64",
                             err.to_string(),
                         )
-                    })?
-                    .unwrap_or(mime_type.as_str());
-                let upload_result = uploader
-                    .upload_owned_base64(data_base64, detected_mime_type)
-                    .await?;
+                    })?;
+                prepared_items.push(PreparedOpenAiImageItem::Decoded {
+                    bytes,
+                    mime_type: detected_mime_type
+                        .map(str::to_string)
+                        .unwrap_or(mime_type),
+                });
+                if multi_item {
+                    tokio::task::yield_now().await;
+                }
+            }
+            OpenAiImageItem::Url(url) => {
+                prepared_items.push(PreparedOpenAiImageItem::Url(url));
+            }
+        }
+    }
+
+    let upload_started = Instant::now();
+    let mut uploaded = Vec::with_capacity(prepared_items.len());
+    for prepared_item in prepared_items {
+        match prepared_item {
+            PreparedOpenAiImageItem::Decoded { bytes, mime_type } => {
+                let upload_result = uploader.upload_bytes(bytes, &mime_type).await?;
                 let final_url = build_openai_image_output_url(
                     config,
                     &upload_result.provider,
@@ -2414,7 +2434,7 @@ async fn handle_openai_image_response(
                 );
                 uploaded.push(crate::openai_image::UploadedImage { url: final_url });
             }
-            OpenAiImageItem::Url(url) => {
+            PreparedOpenAiImageItem::Url(url) => {
                 let final_url = build_openai_image_output_url(config, "direct", &url);
                 uploaded.push(crate::openai_image::UploadedImage { url: final_url });
             }
@@ -2526,7 +2546,7 @@ async fn handle_aiapidev_openai_image_response(
     .await
     {
         Ok(body) => body,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let status = task_body
         .get("status")
@@ -2600,27 +2620,28 @@ async fn handle_aiapidev_openai_image_response(
     }
 }
 
+fn aiapidev_poll_gateway_error(message: &str) -> Box<Response> {
+    let response = (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({"error": {"code": 502, "message": message}})),
+    )
+        .into_response();
+    Box::new(response)
+}
+
 async fn poll_aiapidev_openai_image_task(
     upstream_client: &reqwest::Client,
     resolved: &ResolvedUpstream,
     request_id: &str,
     block_cache: Option<&Arc<UpstreamBlockCache>>,
     block_cache_key: Option<&UpstreamBlockCacheKey>,
-) -> std::result::Result<Value, Response> {
+) -> std::result::Result<Value, Box<Response>> {
     let deadline = Instant::now() + AIAPIDEV_MAX_POLL_TIME;
     let mut consecutive_failures = 0usize;
     loop {
         let task_path = format!("/v1/tasks/{request_id}");
-        let task_url = match build_upstream_url(&resolved.base_url, &task_path, None) {
-            Ok(url) => url,
-            Err(_err) => {
-                return Err((
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({"error": {"code": 502, "message": MSG_UPSTREAM_URL_INVALID}})),
-                )
-                    .into_response());
-            }
-        };
+        let task_url = build_upstream_url(&resolved.base_url, &task_path, None)
+            .map_err(|_| aiapidev_poll_gateway_error(MSG_UPSTREAM_URL_INVALID))?;
         let response = upstream_client
             .get(task_url)
             .header(AUTHORIZATION, format!("Bearer {}", resolved.api_key))
@@ -2632,19 +2653,16 @@ async fn poll_aiapidev_openai_image_task(
             Err(err) => {
                 consecutive_failures += 1;
                 if consecutive_failures >= AIAPIDEV_MAX_CONSECUTIVE_POLL_FAILURES {
-                    return Err((
-                        StatusCode::BAD_GATEWAY,
-                        Json(json!({"error": {"code": 502, "message": classify_reqwest_proxy_message(&err)}})),
-                    )
-                        .into_response());
+                    let message = classify_reqwest_proxy_message(&err);
+                    return Err(aiapidev_poll_gateway_error(message));
                 }
                 if Instant::now() >= deadline {
-                    return Err(proxy_error_response(
+                    return Err(Box::new(proxy_error_response(
                         StatusCode::BAD_GATEWAY,
                         MSG_AIAPIDEV_POLL_TIMEOUT,
                         "aiapidev_poll_task",
                         "timeout",
-                    ));
+                    )));
                 }
                 tokio::time::sleep(AIAPIDEV_OPENAI_IMAGE_POLL_INTERVAL).await;
                 continue;
@@ -2658,16 +2676,10 @@ async fn poll_aiapidev_openai_image_task(
                 .get(CONTENT_TYPE)
                 .cloned()
                 .unwrap_or_else(|| HeaderValue::from_static("application/json"));
-            let body_bytes = match response.bytes().await {
-                Ok(body) => body,
-                Err(_err) => {
-                    return Err((
-                        StatusCode::BAD_GATEWAY,
-                        Json(json!({"error": {"code": 502, "message": MSG_READ_UPSTREAM_BODY_FAILED}})),
-                    )
-                        .into_response());
-                }
-            };
+            let body_bytes = response
+                .bytes()
+                .await
+                .map_err(|_| aiapidev_poll_gateway_error(MSG_READ_UPSTREAM_BODY_FAILED))?;
             let response_status =
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let is_blockable =
@@ -2681,19 +2693,19 @@ async fn poll_aiapidev_openai_image_task(
             )
             .await;
             if is_blockable {
-                return Err(raw_response_with_upstream_status(
+                return Err(Box::new(raw_response_with_upstream_status(
                     block_error_response_status(response_status, &body_bytes),
                     response_status,
                     content_type,
                     body_bytes.to_vec(),
-                ));
+                )));
             }
             if !is_aiapidev_retryable_poll_status(response_status) {
-                return Err(raw_response_with_body(
+                return Err(Box::new(raw_response_with_body(
                     response_status,
                     content_type,
                     body_bytes.to_vec(),
-                ));
+                )));
             }
             consecutive_failures += 1;
             if consecutive_failures >= AIAPIDEV_MAX_CONSECUTIVE_POLL_FAILURES {
@@ -2705,19 +2717,19 @@ async fn poll_aiapidev_openai_image_task(
                     &body_bytes,
                 )
                 .await;
-                return Err(raw_response_with_body(
+                return Err(Box::new(raw_response_with_body(
                     response_status,
                     content_type,
                     body_bytes.to_vec(),
-                ));
+                )));
             }
             if Instant::now() >= deadline {
-                return Err(proxy_error_response(
+                return Err(Box::new(proxy_error_response(
                     StatusCode::BAD_GATEWAY,
                     MSG_AIAPIDEV_POLL_TIMEOUT,
                     "aiapidev_poll_task",
                     "timeout",
-                ));
+                )));
             }
             tokio::time::sleep(AIAPIDEV_OPENAI_IMAGE_POLL_INTERVAL).await;
             continue;
@@ -2727,12 +2739,12 @@ async fn poll_aiapidev_openai_image_task(
         let task_body: Value = match response.json().await {
             Ok(body) => body,
             Err(_) => {
-                return Err(proxy_error_response(
+                return Err(Box::new(proxy_error_response(
                     StatusCode::BAD_GATEWAY,
                     MSG_AIAPIDEV_POLL_PARSE_FAILED,
                     "aiapidev_parse_task_response",
                     "invalid_json",
-                ));
+                )));
             }
         };
         let status = task_body
@@ -2744,12 +2756,12 @@ async fn poll_aiapidev_openai_image_task(
             return Ok(task_body);
         }
         if Instant::now() >= deadline {
-            return Err(proxy_error_response(
+            return Err(Box::new(proxy_error_response(
                 StatusCode::BAD_GATEWAY,
                 MSG_AIAPIDEV_POLL_TIMEOUT,
                 "aiapidev_poll_task",
                 "timeout",
-            ));
+            )));
         }
         tokio::time::sleep(AIAPIDEV_OPENAI_IMAGE_POLL_INTERVAL).await;
     }
@@ -2837,7 +2849,7 @@ async fn handle_aiapidev_response(
     .await
     {
         Ok(body) => body,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let status = task_body
         .get("status")
@@ -2918,21 +2930,13 @@ async fn poll_aiapidev_task(
     poll_interval: Duration,
     block_cache: Option<&Arc<UpstreamBlockCache>>,
     block_cache_key: Option<&UpstreamBlockCacheKey>,
-) -> std::result::Result<Value, Response> {
+) -> std::result::Result<Value, Box<Response>> {
     let deadline = Instant::now() + AIAPIDEV_MAX_POLL_TIME;
     let mut consecutive_failures = 0usize;
     loop {
         let task_path = format!("/v1beta/tasks/{request_id}");
-        let task_url = match build_upstream_url(&resolved.base_url, &task_path, None) {
-            Ok(url) => url,
-            Err(_err) => {
-                return Err((
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({"error": {"code": 502, "message": MSG_UPSTREAM_URL_INVALID}})),
-                )
-                    .into_response());
-            }
-        };
+        let task_url = build_upstream_url(&resolved.base_url, &task_path, None)
+            .map_err(|_| aiapidev_poll_gateway_error(MSG_UPSTREAM_URL_INVALID))?;
         let response = upstream_client
             .get(task_url)
             .header("x-goog-api-key", resolved.api_key.clone())
@@ -2944,19 +2948,16 @@ async fn poll_aiapidev_task(
             Err(err) => {
                 consecutive_failures += 1;
                 if consecutive_failures >= AIAPIDEV_MAX_CONSECUTIVE_POLL_FAILURES {
-                    return Err((
-                        StatusCode::BAD_GATEWAY,
-                        Json(json!({"error": {"code": 502, "message": classify_reqwest_proxy_message(&err)}})),
-                    )
-                        .into_response());
+                    let message = classify_reqwest_proxy_message(&err);
+                    return Err(aiapidev_poll_gateway_error(message));
                 }
                 if Instant::now() >= deadline {
-                    return Err(proxy_error_response(
+                    return Err(Box::new(proxy_error_response(
                         StatusCode::BAD_GATEWAY,
                         MSG_AIAPIDEV_POLL_TIMEOUT,
                         "aiapidev_poll_task",
                         "timeout",
-                    ));
+                    )));
                 }
                 tokio::time::sleep(poll_interval).await;
                 continue;
@@ -2970,16 +2971,10 @@ async fn poll_aiapidev_task(
                 .get(CONTENT_TYPE)
                 .cloned()
                 .unwrap_or_else(|| HeaderValue::from_static("application/json"));
-            let body_bytes = match response.bytes().await {
-                Ok(body) => body,
-                Err(_err) => {
-                    return Err((
-                        StatusCode::BAD_GATEWAY,
-                        Json(json!({"error": {"code": 502, "message": MSG_READ_UPSTREAM_BODY_FAILED}})),
-                    )
-                        .into_response());
-                }
-            };
+            let body_bytes = response
+                .bytes()
+                .await
+                .map_err(|_| aiapidev_poll_gateway_error(MSG_READ_UPSTREAM_BODY_FAILED))?;
             let response_status =
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let is_blockable =
@@ -2993,19 +2988,19 @@ async fn poll_aiapidev_task(
             )
             .await;
             if is_blockable {
-                return Err(raw_response_with_upstream_status(
+                return Err(Box::new(raw_response_with_upstream_status(
                     block_error_response_status(response_status, &body_bytes),
                     response_status,
                     content_type,
                     body_bytes.to_vec(),
-                ));
+                )));
             }
             if !is_aiapidev_retryable_poll_status(response_status) {
-                return Err(raw_response_with_body(
+                return Err(Box::new(raw_response_with_body(
                     response_status,
                     content_type,
                     body_bytes.to_vec(),
-                ));
+                )));
             }
             consecutive_failures += 1;
             if consecutive_failures >= AIAPIDEV_MAX_CONSECUTIVE_POLL_FAILURES {
@@ -3017,19 +3012,19 @@ async fn poll_aiapidev_task(
                     &body_bytes,
                 )
                 .await;
-                return Err(raw_response_with_body(
+                return Err(Box::new(raw_response_with_body(
                     response_status,
                     content_type,
                     body_bytes.to_vec(),
-                ));
+                )));
             }
             if Instant::now() >= deadline {
-                return Err(proxy_error_response(
+                return Err(Box::new(proxy_error_response(
                     StatusCode::BAD_GATEWAY,
                     MSG_AIAPIDEV_POLL_TIMEOUT,
                     "aiapidev_poll_task",
                     "timeout",
-                ));
+                )));
             }
             tokio::time::sleep(poll_interval).await;
             continue;
@@ -3039,12 +3034,12 @@ async fn poll_aiapidev_task(
         let task_body: Value = match response.json().await {
             Ok(body) => body,
             Err(_) => {
-                return Err(proxy_error_response(
+                return Err(Box::new(proxy_error_response(
                     StatusCode::BAD_GATEWAY,
                     MSG_AIAPIDEV_POLL_PARSE_FAILED,
                     "aiapidev_parse_task_response",
                     "invalid_json",
-                ));
+                )));
             }
         };
         let status = task_body
@@ -3056,12 +3051,12 @@ async fn poll_aiapidev_task(
             return Ok(task_body);
         }
         if Instant::now() >= deadline {
-            return Err(proxy_error_response(
+            return Err(Box::new(proxy_error_response(
                 StatusCode::BAD_GATEWAY,
                 MSG_AIAPIDEV_POLL_TIMEOUT,
                 "aiapidev_poll_task",
                 "timeout",
-            ));
+            )));
         }
         tokio::time::sleep(poll_interval).await;
     }
@@ -3525,7 +3520,11 @@ struct ParsedOpenAiImageDataUrl<'a> {
 }
 
 fn parse_openai_image_data_url(raw: &str) -> Option<ParsedOpenAiImageDataUrl<'_>> {
-    let payload = raw.strip_prefix("data:")?;
+    let prefix = raw.get(..5)?;
+    if !prefix.eq_ignore_ascii_case("data:") {
+        return None;
+    }
+    let payload = &raw[5..];
     let (metadata, data_base64) = payload.split_once(',')?;
     let data_base64 = data_base64.trim();
     if data_base64.is_empty() {

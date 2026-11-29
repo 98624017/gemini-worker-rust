@@ -2,10 +2,12 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Result, anyhow};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use rand::Rng;
 use reqwest::Body;
@@ -29,6 +31,7 @@ pub type BoxUploadFuture = Pin<Box<dyn Future<Output = Result<UploadResult>> + S
 
 const UPLOAD_USER_AGENT: &str = "ComfyUI-Banana/1.0";
 const BASE64_STREAM_INPUT_CHARS: usize = 32 * 1024;
+const UNSIGNED_PAYLOAD_HASH: &str = "UNSIGNED-PAYLOAD";
 
 #[derive(Clone)]
 enum Base64Source {
@@ -72,12 +75,18 @@ impl Uploader {
     }
 
     pub async fn upload_image(&self, data: &[u8], mime_type: &str) -> Result<UploadResult> {
+        self.upload_bytes(Bytes::copy_from_slice(data), mime_type)
+            .await
+    }
+
+    pub(crate) async fn upload_bytes(&self, data: Bytes, mime_type: &str) -> Result<UploadResult> {
         match parse_image_host_mode(&self.config.image_host_mode)? {
-            ImageHostMode::Legacy => self.upload_legacy(data, mime_type).await,
-            ImageHostMode::R2 => self.upload_r2(data, mime_type).await,
-            ImageHostMode::R2ThenLegacy => match self.upload_r2(data, mime_type).await {
+            ImageHostMode::Legacy => self.upload_legacy_bytes(data, mime_type).await,
+            ImageHostMode::R2 => self.upload_r2_bytes(data, mime_type).await,
+            ImageHostMode::R2ThenLegacy => match self.upload_r2_bytes(data.clone(), mime_type).await
+            {
                 Ok(result) => Ok(result),
-                Err(_) => self.upload_legacy(data, mime_type).await,
+                Err(_) => self.upload_legacy_bytes(data, mime_type).await,
             },
         }
     }
@@ -109,12 +118,12 @@ impl Uploader {
             .await
     }
 
-    pub(crate) async fn upload_owned_base64(
+    pub(crate) async fn upload_shared_owned_base64(
         &self,
-        data_base64: String,
+        data_base64: Arc<String>,
         mime_type: &str,
     ) -> Result<UploadResult> {
-        self.upload_base64(Base64Source::Owned(Arc::new(data_base64)), mime_type)
+        self.upload_base64(Base64Source::Owned(data_base64), mime_type)
             .await
     }
 
@@ -135,9 +144,9 @@ impl Uploader {
         }
     }
 
-    async fn upload_legacy(&self, data: &[u8], mime_type: &str) -> Result<UploadResult> {
+    async fn upload_legacy_bytes(&self, data: Bytes, mime_type: &str) -> Result<UploadResult> {
         if let Ok(url) = self
-            .upload_to_uguu(&self.config.legacy_uguu_upload_url, data, mime_type)
+            .upload_bytes_to_uguu(&self.config.legacy_uguu_upload_url, data.clone(), mime_type)
             .await
         {
             return Ok(UploadResult {
@@ -147,7 +156,7 @@ impl Uploader {
         }
 
         let url = self
-            .upload_to_kefan(&self.config.legacy_kefan_upload_url, data, mime_type)
+            .upload_bytes_to_kefan(&self.config.legacy_kefan_upload_url, data, mime_type)
             .await?;
         Ok(UploadResult {
             url,
@@ -177,10 +186,10 @@ impl Uploader {
         })
     }
 
-    async fn upload_to_uguu(
+    async fn upload_bytes_to_uguu(
         &self,
         target_url: &str,
-        data: &[u8],
+        data: Bytes,
         mime_type: &str,
     ) -> Result<String> {
         #[derive(Deserialize)]
@@ -193,7 +202,8 @@ impl Uploader {
             url: String,
         }
 
-        let part = Part::bytes(data.to_vec())
+        let content_length = data.len() as u64;
+        let part = Part::stream_with_length(Body::from(data), content_length)
             .file_name(format!("image{}", extension_from_mime(mime_type)))
             .mime_str(mime_type)?;
         let form = Form::new().part("files[]", part);
@@ -218,10 +228,10 @@ impl Uploader {
         Ok(parsed.files[0].url.clone())
     }
 
-    async fn upload_to_kefan(
+    async fn upload_bytes_to_kefan(
         &self,
         target_url: &str,
-        data: &[u8],
+        data: Bytes,
         mime_type: &str,
     ) -> Result<String> {
         #[derive(Deserialize)]
@@ -230,7 +240,8 @@ impl Uploader {
             data: String,
         }
 
-        let part = Part::bytes(data.to_vec())
+        let content_length = data.len() as u64;
+        let part = Part::stream_with_length(Body::from(data), content_length)
             .file_name(format!("image{}", extension_from_mime(mime_type)))
             .mime_str(mime_type)?;
         let form = Form::new().part("file", part);
@@ -250,55 +261,42 @@ impl Uploader {
         Ok(parsed.data)
     }
 
-    async fn upload_r2(&self, data: &[u8], mime_type: &str) -> Result<UploadResult> {
+    async fn upload_r2_bytes(&self, data: Bytes, mime_type: &str) -> Result<UploadResult> {
         let endpoint = Url::parse(&self.config.r2_endpoint)?;
+        let now = OffsetDateTime::now_utc();
         let key = build_r2_object_key(
             &self.config.r2_object_prefix,
             mime_type,
-            OffsetDateTime::now_utc(),
+            now,
             random_hex(4),
         );
-        let body = data.to_vec();
         let (object_url, canonical_uri) =
             build_r2_object_url(&endpoint, &self.config.r2_bucket, &key)?;
-
-        let amz_date_format: &[FormatItem<'static>] =
-            format_description!("[year][month][day]T[hour][minute][second]Z");
-        let date_stamp_format: &[FormatItem<'static>] = format_description!("[year][month][day]");
-        let now = OffsetDateTime::now_utc();
-        let amz_date = now.format(amz_date_format)?;
-        let date_stamp = now.format(date_stamp_format)?;
-        let payload_hash = sha256_hex(&body);
-
-        let canonical_headers = format!(
-            "content-type:{mime_type}\nhost:{}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n",
-            endpoint.host_str().unwrap_or_default()
-        );
-        let signed_headers = "content-type;host;x-amz-content-sha256;x-amz-date";
-        let canonical_request = format!(
-            "PUT\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
-        );
-        let credential_scope = format!("{date_stamp}/auto/s3/aws4_request");
-        let string_to_sign = format!(
-            "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
-            sha256_hex(canonical_request.as_bytes())
-        );
-        let signing_key =
-            derive_aws_v4_signing_key(&self.config.r2_secret_access_key, &date_stamp, "auto", "s3");
-        let signature = hex::encode(hmac_sha256(&signing_key, &string_to_sign)?);
-        let authorization = format!(
-            "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
-            self.config.r2_access_key_id, credential_scope, signed_headers, signature
-        );
+        let payload_hash = if can_use_unsigned_r2_payload(&endpoint, &self.config) {
+            UNSIGNED_PAYLOAD_HASH.to_string()
+        } else {
+            sha256_hex(&data)
+        };
+        let signed = sign_r2_put_headers(
+            &endpoint,
+            &canonical_uri,
+            mime_type,
+            payload_hash,
+            &self.config.r2_access_key_id,
+            &self.config.r2_secret_access_key,
+            now,
+        )?;
+        let content_length = data.len() as u64;
 
         let response = self
             .client
             .put(object_url)
-            .header(reqwest::header::CONTENT_TYPE, mime_type)
-            .header("X-Amz-Content-Sha256", payload_hash)
-            .header("X-Amz-Date", amz_date)
-            .header(reqwest::header::AUTHORIZATION, authorization)
-            .body(body)
+            .header(CONTENT_TYPE, mime_type)
+            .header(CONTENT_LENGTH, content_length.to_string())
+            .header("X-Amz-Content-Sha256", signed.payload_hash)
+            .header("X-Amz-Date", signed.amz_date)
+            .header(AUTHORIZATION, signed.authorization)
+            .body(Body::from(data))
             .send()
             .await?;
         let status = response.status();
@@ -395,10 +393,10 @@ impl Uploader {
             url: String,
         }
 
-        let decoded_len = decoded_base64_len(data_base64.as_ref())?;
+        let (reader, decoded_len, stream_state) = prepare_base64_stream(data_base64)?;
         let response = self
             .send_streaming_multipart_reader(
-                Base64DecodedReader::new(data_base64),
+                reader,
                 decoded_len,
                 &self.config.legacy_uguu_upload_url,
                 "files[]",
@@ -411,6 +409,7 @@ impl Uploader {
         if !status.is_success() {
             return Err(anyhow!("uguu status {}: {}", status, body.trim()));
         }
+        stream_state.verify_complete(decoded_len)?;
         let parsed: UguuResponse = serde_json::from_str(&body)
             .map_err(|err| anyhow!("uguu invalid json: {err}: {}", body.trim()))?;
         if !parsed.success || parsed.files.is_empty() || parsed.files[0].url.trim().is_empty() {
@@ -461,10 +460,10 @@ impl Uploader {
             data: String,
         }
 
-        let decoded_len = decoded_base64_len(data_base64.as_ref())?;
+        let (reader, decoded_len, stream_state) = prepare_base64_stream(data_base64)?;
         let response = self
             .send_streaming_multipart_reader(
-                Base64DecodedReader::new(data_base64),
+                reader,
                 decoded_len,
                 &self.config.legacy_kefan_upload_url,
                 "file",
@@ -472,7 +471,12 @@ impl Uploader {
                 false,
             )
             .await?;
+        let status = response.status();
         let body = response.text().await?;
+        if !status.is_success() {
+            return Err(anyhow!("kefan status {}: {}", status, body.trim()));
+        }
+        stream_state.verify_complete(decoded_len)?;
         let parsed: KefanResponse = serde_json::from_str(&body)
             .map_err(|err| anyhow!("kefan invalid json: {err}: {}", body.trim()))?;
         if !parsed.success || parsed.data.trim().is_empty() {
@@ -538,51 +542,37 @@ impl Uploader {
         mime_type: &str,
     ) -> Result<UploadResult> {
         let endpoint = Url::parse(&self.config.r2_endpoint)?;
+        let now = OffsetDateTime::now_utc();
         let key = build_r2_object_key(
             &self.config.r2_object_prefix,
             mime_type,
-            OffsetDateTime::now_utc(),
+            now,
             random_hex(4),
         );
         let (object_url, canonical_uri) =
             build_r2_object_url(&endpoint, &self.config.r2_bucket, &key)?;
-
-        let amz_date_format: &[FormatItem<'static>] =
-            format_description!("[year][month][day]T[hour][minute][second]Z");
-        let date_stamp_format: &[FormatItem<'static>] = format_description!("[year][month][day]");
-        let now = OffsetDateTime::now_utc();
-        let amz_date = now.format(amz_date_format)?;
-        let date_stamp = now.format(date_stamp_format)?;
-        let payload_hash = sha256_hex_blob(blob, runtime).await?;
-
-        let canonical_headers = format!(
-            "content-type:{mime_type}\nhost:{}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n",
-            endpoint.host_str().unwrap_or_default()
-        );
-        let signed_headers = "content-type;host;x-amz-content-sha256;x-amz-date";
-        let canonical_request = format!(
-            "PUT\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
-        );
-        let credential_scope = format!("{date_stamp}/auto/s3/aws4_request");
-        let string_to_sign = format!(
-            "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
-            sha256_hex(canonical_request.as_bytes())
-        );
-        let signing_key =
-            derive_aws_v4_signing_key(&self.config.r2_secret_access_key, &date_stamp, "auto", "s3");
-        let signature = hex::encode(hmac_sha256(&signing_key, &string_to_sign)?);
-        let authorization = format!(
-            "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
-            self.config.r2_access_key_id, credential_scope, signed_headers, signature
-        );
+        let payload_hash = if can_use_unsigned_r2_payload(&endpoint, &self.config) {
+            UNSIGNED_PAYLOAD_HASH.to_string()
+        } else {
+            sha256_hex_blob(blob, runtime).await?
+        };
+        let signed = sign_r2_put_headers(
+            &endpoint,
+            &canonical_uri,
+            mime_type,
+            payload_hash,
+            &self.config.r2_access_key_id,
+            &self.config.r2_secret_access_key,
+            now,
+        )?;
 
         let reader = runtime.open_reader(blob).await?;
         let response = put_object_stream(
             &self.client,
             object_url,
-            authorization,
-            amz_date,
-            payload_hash,
+            signed.authorization,
+            signed.amz_date,
+            signed.payload_hash,
             mime_type,
             blob.meta().size_bytes,
             reader,
@@ -614,54 +604,45 @@ impl Uploader {
         mime_type: &str,
     ) -> Result<UploadResult> {
         let endpoint = Url::parse(&self.config.r2_endpoint)?;
+        let now = OffsetDateTime::now_utc();
         let key = build_r2_object_key(
             &self.config.r2_object_prefix,
             mime_type,
-            OffsetDateTime::now_utc(),
+            now,
             random_hex(4),
         );
         let (object_url, canonical_uri) =
             build_r2_object_url(&endpoint, &self.config.r2_bucket, &key)?;
 
-        let amz_date_format: &[FormatItem<'static>] =
-            format_description!("[year][month][day]T[hour][minute][second]Z");
-        let date_stamp_format: &[FormatItem<'static>] = format_description!("[year][month][day]");
-        let now = OffsetDateTime::now_utc();
-        let amz_date = now.format(amz_date_format)?;
-        let date_stamp = now.format(date_stamp_format)?;
-        let payload_hash = sha256_hex_base64(data_base64.as_ref())?;
-        let content_length = decoded_base64_len(data_base64.as_ref())?;
-
-        let canonical_headers = format!(
-            "content-type:{mime_type}\nhost:{}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n",
-            endpoint.host_str().unwrap_or_default()
-        );
-        let signed_headers = "content-type;host;x-amz-content-sha256;x-amz-date";
-        let canonical_request = format!(
-            "PUT\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
-        );
-        let credential_scope = format!("{date_stamp}/auto/s3/aws4_request");
-        let string_to_sign = format!(
-            "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
-            sha256_hex(canonical_request.as_bytes())
-        );
-        let signing_key =
-            derive_aws_v4_signing_key(&self.config.r2_secret_access_key, &date_stamp, "auto", "s3");
-        let signature = hex::encode(hmac_sha256(&signing_key, &string_to_sign)?);
-        let authorization = format!(
-            "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
-            self.config.r2_access_key_id, credential_scope, signed_headers, signature
-        );
+        let (reader, content_length, stream_state) = prepare_base64_stream(data_base64)?;
+        let payload_hash = if can_use_unsigned_r2_payload(&endpoint, &self.config) {
+            UNSIGNED_PAYLOAD_HASH.to_string()
+        } else {
+            sha256_hex_base64_with_first_chunk(
+                reader.data_base64.as_ref(),
+                reader.offset,
+                &reader.pending,
+            )?
+        };
+        let signed = sign_r2_put_headers(
+            &endpoint,
+            &canonical_uri,
+            mime_type,
+            payload_hash,
+            &self.config.r2_access_key_id,
+            &self.config.r2_secret_access_key,
+            now,
+        )?;
 
         let response = put_object_stream(
             &self.client,
             object_url,
-            authorization,
-            amz_date,
-            payload_hash,
+            signed.authorization,
+            signed.amz_date,
+            signed.payload_hash,
             mime_type,
             content_length,
-            Base64DecodedReader::new(data_base64),
+            reader,
         )
         .await?;
         let status = response.status();
@@ -673,6 +654,7 @@ impl Uploader {
                 body.trim()
             ));
         }
+        stream_state.verify_complete(content_length)?;
 
         Ok(UploadResult {
             url: format!(
@@ -770,12 +752,65 @@ fn build_r2_object_url(endpoint: &Url, bucket: &str, key: &str) -> Result<(Strin
     Ok((object_url.to_string(), canonical_uri))
 }
 
+struct SignedR2PutHeaders {
+    amz_date: String,
+    payload_hash: String,
+    authorization: String,
+}
+
+fn can_use_unsigned_r2_payload(endpoint: &Url, config: &Config) -> bool {
+    endpoint.scheme().eq_ignore_ascii_case("https") && !config.upload_insecure_skip_verify
+}
+
+fn sign_r2_put_headers(
+    endpoint: &Url,
+    canonical_uri: &str,
+    mime_type: &str,
+    payload_hash: String,
+    access_key_id: &str,
+    secret_access_key: &str,
+    now: OffsetDateTime,
+) -> Result<SignedR2PutHeaders> {
+    let amz_date_format: &[FormatItem<'static>] =
+        format_description!("[year][month][day]T[hour][minute][second]Z");
+    let date_stamp_format: &[FormatItem<'static>] = format_description!("[year][month][day]");
+    let amz_date = now.format(amz_date_format)?;
+    let date_stamp = now.format(date_stamp_format)?;
+
+    let canonical_headers = format!(
+        "content-type:{mime_type}\nhost:{}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n",
+        endpoint.host_str().unwrap_or_default()
+    );
+    let signed_headers = "content-type;host;x-amz-content-sha256;x-amz-date";
+    let canonical_request = format!(
+        "PUT\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    );
+    let credential_scope = format!("{date_stamp}/auto/s3/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+    let signing_key = derive_aws_v4_signing_key(secret_access_key, &date_stamp, "auto", "s3");
+    let signature = hex::encode(hmac_sha256(&signing_key, &string_to_sign)?);
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+        access_key_id, credential_scope, signed_headers, signature
+    );
+
+    Ok(SignedR2PutHeaders {
+        amz_date,
+        payload_hash,
+        authorization,
+    })
+}
+
 fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
     hex::encode(hasher.finalize())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn validate_base64_image(data: &str) -> Result<Option<&'static str>> {
     let mut output = [0_u8; BASE64_STREAM_INPUT_CHARS / 4 * 3];
     let mut mime_type = None;
@@ -796,6 +831,43 @@ pub(crate) fn validate_base64_image(data: &str) -> Result<Option<&'static str>> 
     Ok(mime_type)
 }
 
+pub(crate) fn decode_base64_image_in_place(
+    data_base64: String,
+) -> Result<(Bytes, Option<&'static str>)> {
+    let mut buffer = data_base64.into_bytes();
+    let total_len = buffer.len();
+    if total_len == 0 {
+        return Ok((Bytes::new(), None));
+    }
+    if !total_len.is_multiple_of(4) {
+        return Err(anyhow!("invalid base64 length"));
+    }
+
+    let mut decoded = [0_u8; BASE64_STREAM_INPUT_CHARS / 4 * 3];
+    let mut read_offset = 0;
+    let mut write_offset = 0;
+    let mut mime_type = None;
+
+    while read_offset < total_len {
+        let end = next_base64_chunk_end(total_len, read_offset);
+        let is_last = end >= total_len;
+        let chunk = &buffer[read_offset..end];
+        if !is_last && chunk.contains(&b'=') {
+            return Err(anyhow!("invalid base64 padding before end of image"));
+        }
+        let written = STANDARD.decode_slice(chunk, &mut decoded)?;
+        if read_offset == 0 {
+            mime_type = crate::image_io::sniff_image_mime_type(&decoded[..written]);
+        }
+        buffer[write_offset..write_offset + written].copy_from_slice(&decoded[..written]);
+        write_offset += written;
+        read_offset = end;
+    }
+
+    buffer.truncate(write_offset);
+    Ok((Bytes::from(buffer), mime_type))
+}
+
 fn decoded_base64_len(data_base64: &str) -> Result<u64> {
     if data_base64.is_empty() {
         return Ok(0);
@@ -814,12 +886,21 @@ fn decoded_base64_len(data_base64: &str) -> Result<u64> {
     Ok(((data_base64.len() / 4) * 3 - padding) as u64)
 }
 
-fn sha256_hex_base64(data_base64: &str) -> Result<String> {
+fn sha256_hex_base64_with_first_chunk(
+    data_base64: &str,
+    mut offset: usize,
+    first_decoded: &[u8],
+) -> Result<String> {
     let mut hasher = Sha256::new();
-    let mut offset = 0;
+    hasher.update(first_decoded);
     while offset < data_base64.len() {
         let end = next_base64_chunk_end(data_base64.len(), offset);
-        let decoded = decode_base64_chunk(&data_base64.as_bytes()[offset..end])?;
+        let is_last = end >= data_base64.len();
+        let chunk = &data_base64.as_bytes()[offset..end];
+        if !is_last && chunk.contains(&b'=') {
+            return Err(anyhow!("invalid base64 padding before end of image"));
+        }
+        let decoded = decode_base64_chunk(chunk)?;
         hasher.update(&decoded);
         offset = end;
     }
@@ -842,20 +923,90 @@ fn decode_base64_chunk(chunk: &[u8]) -> Result<Vec<u8>> {
     Ok(decoded)
 }
 
+#[derive(Default)]
+struct Base64StreamState {
+    bytes_emitted: AtomicU64,
+    failed: AtomicBool,
+}
+
+impl Base64StreamState {
+    fn record_emitted(&self, count: usize) {
+        self.bytes_emitted
+            .fetch_add(count as u64, Ordering::AcqRel);
+    }
+
+    fn mark_failed(&self) {
+        self.failed.store(true, Ordering::Release);
+    }
+
+    fn verify_complete(&self, expected_len: u64) -> Result<()> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(anyhow!("base64 stream failed while uploading"));
+        }
+        let emitted = self.bytes_emitted.load(Ordering::Acquire);
+        if emitted != expected_len {
+            return Err(anyhow!(
+                "base64 stream terminated early: emitted {emitted} of {expected_len} bytes"
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn prepare_base64_stream(
+    data_base64: Base64Source,
+) -> Result<(Base64DecodedReader, u64, Arc<Base64StreamState>)> {
+    let content_length = decoded_base64_len(data_base64.as_ref())?;
+    let state = Arc::new(Base64StreamState::default());
+    if data_base64.is_empty() {
+        return Ok((
+            Base64DecodedReader::with_initial_chunk(data_base64, 0, Vec::new(), Arc::clone(&state)),
+            0,
+            state,
+        ));
+    }
+
+    let first_end = next_base64_chunk_end(data_base64.len(), 0);
+    let is_last = first_end >= data_base64.len();
+    let first_chunk = &data_base64.as_bytes()[..first_end];
+    if !is_last && first_chunk.contains(&b'=') {
+        return Err(anyhow!("invalid base64 padding before end of image"));
+    }
+    let first_decoded = decode_base64_chunk(first_chunk)?;
+
+    Ok((
+        Base64DecodedReader::with_initial_chunk(
+            data_base64,
+            first_end,
+            first_decoded,
+            Arc::clone(&state),
+        ),
+        content_length,
+        state,
+    ))
+}
+
 struct Base64DecodedReader {
     data_base64: Base64Source,
     offset: usize,
     pending: Vec<u8>,
     pending_offset: usize,
+    state: Arc<Base64StreamState>,
 }
 
 impl Base64DecodedReader {
-    fn new(data_base64: Base64Source) -> Self {
+    fn with_initial_chunk(
+        data_base64: Base64Source,
+        offset: usize,
+        pending: Vec<u8>,
+        state: Arc<Base64StreamState>,
+    ) -> Self {
         Self {
             data_base64,
-            offset: 0,
-            pending: Vec::new(),
+            offset,
+            pending,
             pending_offset: 0,
+            state,
         }
     }
 }
@@ -866,29 +1017,48 @@ impl tokio::io::AsyncRead for Base64DecodedReader {
         _cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<io::Result<()>> {
-        while buf.remaining() > 0 {
-            if self.pending_offset < self.pending.len() {
-                let available = self.pending.len() - self.pending_offset;
-                let to_copy = available.min(buf.remaining());
-                buf.put_slice(&self.pending[self.pending_offset..self.pending_offset + to_copy]);
-                self.pending_offset += to_copy;
-                if self.pending_offset < self.pending.len() {
-                    return std::task::Poll::Ready(Ok(()));
-                }
-                self.pending.clear();
-                self.pending_offset = 0;
-                continue;
-            }
+        if buf.remaining() == 0 {
+            return std::task::Poll::Ready(Ok(()));
+        }
 
+        if self.pending_offset >= self.pending.len() {
             if self.offset >= self.data_base64.len() {
                 return std::task::Poll::Ready(Ok(()));
             }
 
             let end = next_base64_chunk_end(self.data_base64.len(), self.offset);
-            let decoded = decode_base64_chunk(&self.data_base64.as_bytes()[self.offset..end])
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            let is_last = end >= self.data_base64.len();
+            let chunk = &self.data_base64.as_bytes()[self.offset..end];
+            if !is_last && chunk.contains(&b'=') {
+                self.state.mark_failed();
+                return std::task::Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid base64 padding before end of image",
+                )));
+            }
+            let decoded = match decode_base64_chunk(chunk) {
+                Ok(decoded) => decoded,
+                Err(err) => {
+                    self.state.mark_failed();
+                    return std::task::Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        err,
+                    )));
+                }
+            };
             self.pending = decoded;
+            self.pending_offset = 0;
             self.offset = end;
+        }
+
+        let available = self.pending.len() - self.pending_offset;
+        let to_copy = available.min(buf.remaining());
+        buf.put_slice(&self.pending[self.pending_offset..self.pending_offset + to_copy]);
+        self.pending_offset += to_copy;
+        self.state.record_emitted(to_copy);
+        if self.pending_offset >= self.pending.len() {
+            self.pending.clear();
+            self.pending_offset = 0;
         }
 
         std::task::Poll::Ready(Ok(()))
@@ -1003,6 +1173,203 @@ mod tests {
         assert!(validate_base64_image(&padded_middle).is_err());
     }
 
+    #[test]
+    fn decode_base64_image_in_place_reuses_buffer_and_handles_chunk_boundaries() {
+        use super::{BASE64_STREAM_INPUT_CHARS, decode_base64_image_in_place};
+        use base64::engine::general_purpose::STANDARD;
+
+        let (empty, mime) = decode_base64_image_in_place(String::new()).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(mime, None);
+
+        for length in [12, 24575, 24576, 24577, 49152, 49153] {
+            let mut expected = vec![0_u8; length];
+            expected[..8].copy_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+            for (idx, byte) in expected[8..].iter_mut().enumerate() {
+                *byte = ((idx * 37 + 11) % 251) as u8;
+            }
+            let encoded = STANDARD.encode(&expected);
+            let original_ptr = encoded.as_ptr();
+            let (decoded, mime) = decode_base64_image_in_place(encoded).unwrap();
+            assert_eq!(decoded.as_ptr(), original_ptr);
+            assert_eq!(decoded.as_ref(), expected.as_slice());
+            assert_eq!(mime, Some("image/png"));
+
+            let mut bad_tail = STANDARD.encode(&expected);
+            bad_tail.pop();
+            bad_tail.push('!');
+            assert!(decode_base64_image_in_place(bad_tail).is_err());
+        }
+
+        let mut padded_middle = "A".repeat(BASE64_STREAM_INPUT_CHARS - 4);
+        padded_middle.push_str("AA==AQID");
+        assert!(decode_base64_image_in_place(padded_middle).is_err());
+    }
+
+    #[test]
+    fn r2_unsigned_payload_gating_requires_https_with_cert_verification() {
+        use super::can_use_unsigned_r2_payload;
+
+        let https = url::Url::parse("https://account-id.r2.cloudflarestorage.com").unwrap();
+        let http = url::Url::parse("http://127.0.0.1:9000").unwrap();
+
+        let mut config = crate::test_config();
+        config.upload_insecure_skip_verify = false;
+        assert!(can_use_unsigned_r2_payload(&https, &config));
+        assert!(!can_use_unsigned_r2_payload(&http, &config));
+
+        config.upload_insecure_skip_verify = true;
+        assert!(!can_use_unsigned_r2_payload(&https, &config));
+        assert!(!can_use_unsigned_r2_payload(&http, &config));
+    }
+
+    #[test]
+    fn sign_r2_put_headers_matches_expected_sigv4_for_unsigned_payload() {
+        use super::{UNSIGNED_PAYLOAD_HASH, sign_r2_put_headers};
+        use time::macros::datetime;
+
+        let endpoint = url::Url::parse("https://account-id.r2.cloudflarestorage.com").unwrap();
+        let signed = sign_r2_put_headers(
+            &endpoint,
+            "/images/2026/04/09/demo.png",
+            "image/png",
+            UNSIGNED_PAYLOAD_HASH.to_string(),
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            datetime!(2026-04-09 12:34:56 UTC),
+        )
+        .unwrap();
+
+        assert_eq!(signed.amz_date, "20260409T123456Z");
+        assert_eq!(signed.payload_hash, "UNSIGNED-PAYLOAD");
+        assert_eq!(
+            signed.authorization,
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260409/auto/s3/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, Signature=6233ea32fd3c42bf93e55ec284b35a0641565bb94ced1a1d31d18d64213509d8"
+        );
+    }
+
+    #[tokio::test]
+    async fn base64_stream_reader_reuses_first_chunk_rejects_mid_padding_and_tracks_completion() {
+        use super::{BASE64_STREAM_INPUT_CHARS, Base64Source, prepare_base64_stream};
+        use base64::engine::general_purpose::STANDARD;
+        use tokio::io::AsyncReadExt;
+
+        // 无效首块在发请求前即报错。
+        assert!(prepare_base64_stream(Base64Source::Owned(Arc::new("!!!!".to_string()))).is_err());
+
+        // 小图首块复用且完整产出后通过 verify_complete。
+        let small = STANDARD.encode(b"hello world");
+        let (mut reader, expected_len, state) =
+            prepare_base64_stream(Base64Source::Owned(Arc::new(small))).unwrap();
+        assert!(state.verify_complete(expected_len).is_err());
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"hello world");
+        state.verify_complete(expected_len).unwrap();
+
+        // 多块中第二块含非末块 '=' 填充时流式报错并标记 failed。
+        let mut mid_pad = "A".repeat(BASE64_STREAM_INPUT_CHARS);
+        mid_pad.push_str(&"A".repeat(BASE64_STREAM_INPUT_CHARS - 4));
+        mid_pad.push_str("AA==AQID");
+        let (mut reader, expected_len, state) =
+            prepare_base64_stream(Base64Source::Owned(Arc::new(mid_pad))).unwrap();
+        let mut out = Vec::new();
+        assert!(reader.read_to_end(&mut out).await.is_err());
+        assert!(state.verify_complete(expected_len).is_err());
+    }
+
+    #[tokio::test]
+    async fn base64_upload_fails_when_endpoint_replies_200_without_reading_body() {
+        use axum::routing::post;
+        use base64::engine::general_purpose::STANDARD;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // 模拟宽松端点：未读完请求体即直接返回 200 成功。
+        let app = Router::new().route(
+            "/early-ok",
+            post(|| async {
+                axum::Json(serde_json::json!({
+                    "success": true,
+                    "files": [{"url": "https://img.example.com/early.png"}]
+                }))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut config = crate::test_config();
+        config.image_host_mode = "legacy".to_string();
+        config.legacy_uguu_upload_url = format!("http://{addr}/early-ok");
+        config.legacy_kefan_upload_url = format!("http://{addr}/early-ok");
+        let uploader = Uploader::new(reqwest::Client::new(), config);
+
+        // 构造多块数据并破坏尾部，确保不会把提前 200 误判为上传成功。
+        let mut bad_tail = STANDARD.encode(vec![9_u8; 64 * 1024]);
+        bad_tail.pop();
+        bad_tail.push('!');
+        let err = uploader
+            .upload_shared_owned_base64(Arc::new(bad_tail), "image/png")
+            .await
+            .unwrap_err();
+        assert!(
+            !err.to_string().is_empty(),
+            "early 200 with unreadable/bad tail must fail"
+        );
+
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn uploader_bytes_r2_then_legacy_fallback_preserves_exact_payload() {
+        use axum::routing::post;
+
+        let legacy_body = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&legacy_body);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/{*path}", put(|| async { StatusCode::BAD_GATEWAY }))
+            .route(
+                "/uguu",
+                post(move |body: axum::body::Bytes| {
+                    let captured = Arc::clone(&captured);
+                    async move {
+                        *captured.lock().await = body.to_vec();
+                        axum::Json(serde_json::json!({
+                            "success": true,
+                            "files": [{"url": "https://img.example.com/fallback.png"}]
+                        }))
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut config = crate::test_config();
+        config.image_host_mode = "r2_then_legacy".to_string();
+        config.r2_endpoint = format!("http://{addr}");
+        config.r2_bucket = "images".to_string();
+        config.r2_access_key_id = "key".to_string();
+        config.r2_secret_access_key = "secret".to_string();
+        config.r2_public_base_url = "https://img.example.com".to_string();
+        config.legacy_uguu_upload_url = format!("http://{addr}/uguu");
+        let uploader = Uploader::new(reqwest::Client::new(), config);
+
+        let payload = bytes::Bytes::from_static(b"\x89PNG\r\n\x1a\nfallback-payload");
+        let result = uploader.upload_bytes(payload, "image/png").await.unwrap();
+        assert_eq!(result.provider, "legacy");
+        assert_eq!(result.url, "https://img.example.com/fallback.png");
+        let captured_bytes = legacy_body.lock().await;
+        assert!(
+            captured_bytes
+                .windows(b"fallback-payload".len())
+                .any(|w| w == b"fallback-payload")
+        );
+
+        server.abort();
+        let _ = server.await;
+    }
+
     #[derive(Clone)]
     struct R2StreamState {
         request_started: Arc<Mutex<Option<oneshot::Sender<()>>>>,
@@ -1080,6 +1447,35 @@ mod tests {
 
         assert!(result.url.starts_with("https://img.example.com/images/"));
         assert_eq!(state.body.lock().await.as_slice(), b"abcdef");
+    }
+
+    #[test]
+    fn sha256_hex_base64_with_first_chunk_reuses_first_chunk_and_matches_full_hash() {
+        use super::{
+            BASE64_STREAM_INPUT_CHARS, Base64Source, prepare_base64_stream, sha256_hex,
+            sha256_hex_base64_with_first_chunk,
+        };
+        use base64::engine::general_purpose::STANDARD;
+
+        for raw in [
+            Vec::new(),
+            b"small png payload".to_vec(),
+            (0..(BASE64_STREAM_INPUT_CHARS / 4 * 3 * 2 + 17))
+                .map(|index| (index % 251) as u8)
+                .collect::<Vec<_>>(),
+        ] {
+            let encoded = STANDARD.encode(&raw);
+            let (reader, content_length, _) =
+                prepare_base64_stream(Base64Source::Shared(Arc::from(encoded.as_str()))).unwrap();
+            assert_eq!(content_length, raw.len() as u64);
+            let computed = sha256_hex_base64_with_first_chunk(
+                reader.data_base64.as_ref(),
+                reader.offset,
+                &reader.pending,
+            )
+            .unwrap();
+            assert_eq!(computed, sha256_hex(&raw));
+        }
     }
 
     impl GateReader {

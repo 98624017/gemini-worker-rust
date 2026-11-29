@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -14,6 +14,60 @@ use crate::upload::{Uploader, wrap_external_proxy_url};
 struct InlineDataEntry {
     mime_type: String,
     data: Arc<str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct InlineDataUploadKey {
+    mime_type: String,
+    data: Arc<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum JsonPathStep {
+    Key(String),
+    Index(usize),
+}
+
+struct ExtractedInlineDataSlot {
+    path: Vec<JsonPathStep>,
+    mime_type: String,
+    data: Arc<String>,
+}
+
+struct InlineDataUploadGroup {
+    mime_type: String,
+    data: Arc<String>,
+    paths: Vec<Vec<JsonPathStep>>,
+}
+
+struct SingleSlotRestoreGuard<'a> {
+    body: &'a mut Value,
+    slot: Option<ExtractedInlineDataSlot>,
+}
+
+impl Drop for SingleSlotRestoreGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            set_value_at_path(
+                self.body,
+                &slot.path,
+                Value::String(Arc::unwrap_or_clone(slot.data)),
+            );
+        }
+    }
+}
+
+struct MultiGroupRestoreGuard<'a> {
+    body: &'a mut Value,
+    pending: VecDeque<InlineDataUploadGroup>,
+}
+
+impl Drop for MultiGroupRestoreGuard<'_> {
+    fn drop(&mut self) {
+        for group in self.pending.drain(..) {
+            restore_base64_to_paths(self.body, &group.paths, group.data);
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,29 +91,90 @@ pub async fn finalize_output_urls(
     uploader: &Uploader,
     config: &Config,
 ) -> Result<()> {
-    let entries = scan_inline_data_base64_entries(body);
-    let mut replacements = HashMap::new();
-    let external_proxy_prefix = config.resolved_external_image_proxy_prefix();
-
-    for entry in entries {
-        let upload_result = uploader
-            .upload_inline_data_base64(Arc::clone(&entry.data), &entry.mime_type)
-            .await;
-        let Ok(upload_result) = upload_result else {
-            continue;
-        };
-
-        let final_url = if !should_proxy_standard_output_url(config, &upload_result.provider)
-            || external_proxy_prefix.trim().is_empty()
-        {
-            upload_result.url
-        } else {
-            wrap_external_proxy_url(&external_proxy_prefix, &upload_result.url)
-        };
-        replacements.insert(entry, final_url);
+    let mut slots = extract_inline_data_slots(body);
+    if slots.is_empty() {
+        return Ok(());
     }
 
-    patch_inline_data_urls(body, &replacements);
+    let external_proxy_prefix = config.resolved_external_image_proxy_prefix();
+    if slots.len() == 1 {
+        let slot = slots.pop().expect("single slot must exist");
+        let mut guard = SingleSlotRestoreGuard {
+            body,
+            slot: Some(slot),
+        };
+        let upload_result = {
+            let slot = guard.slot.as_ref().expect("single slot must exist");
+            uploader
+                .upload_shared_owned_base64(Arc::clone(&slot.data), &slot.mime_type)
+                .await
+        };
+        let slot = guard.slot.take().expect("single slot must exist");
+        match upload_result {
+            Ok(upload_result) => {
+                let final_url =
+                    resolve_final_output_url(config, &external_proxy_prefix, &upload_result);
+                set_value_at_path(guard.body, &slot.path, Value::String(final_url));
+            }
+            Err(_) => {
+                set_value_at_path(
+                    guard.body,
+                    &slot.path,
+                    Value::String(Arc::unwrap_or_clone(slot.data)),
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    let mut groups: Vec<InlineDataUploadGroup> = Vec::with_capacity(slots.len());
+    let mut key_to_group: HashMap<InlineDataUploadKey, usize> = HashMap::with_capacity(slots.len());
+    for slot in slots {
+        let key = InlineDataUploadKey {
+            mime_type: slot.mime_type.clone(),
+            data: Arc::clone(&slot.data),
+        };
+        if let Some(&group_index) = key_to_group.get(&key) {
+            groups[group_index].paths.push(slot.path);
+        } else {
+            let group_index = groups.len();
+            key_to_group.insert(key, group_index);
+            groups.push(InlineDataUploadGroup {
+                mime_type: slot.mime_type,
+                data: slot.data,
+                paths: vec![slot.path],
+            });
+        }
+    }
+    // 提前释放去重表对 Arc<String> 的引用，确保唯一图失败恢复时优先零拷贝取回原 String。
+    drop(key_to_group);
+
+    let mut guard = MultiGroupRestoreGuard {
+        body,
+        pending: VecDeque::from(groups),
+    };
+    loop {
+        let upload_result = {
+            let Some(group) = guard.pending.front() else {
+                break;
+            };
+            uploader
+                .upload_shared_owned_base64(Arc::clone(&group.data), &group.mime_type)
+                .await
+        };
+        let group = guard.pending.pop_front().expect("front group must exist");
+        match upload_result {
+            Ok(upload_result) => {
+                let final_url =
+                    resolve_final_output_url(config, &external_proxy_prefix, &upload_result);
+                write_string_to_paths(guard.body, &group.paths, final_url);
+            }
+            Err(_) => {
+                restore_base64_to_paths(guard.body, &group.paths, group.data);
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -164,32 +279,113 @@ fn scan_inline_data_base64_entries(node: &Value) -> Vec<InlineDataEntry> {
     entries
 }
 
-fn patch_inline_data_urls(node: &mut Value, replacements: &HashMap<InlineDataEntry, String>) {
-    match node {
-        Value::Object(map) => {
-            if let Some(Value::Object(inline_data)) = map.get_mut("inlineData")
-                && let (Some(Value::String(data)), Some(Value::String(mime_type))) =
-                    (inline_data.get("data"), inline_data.get("mimeType"))
-            {
-                let entry = InlineDataEntry {
-                    mime_type: mime_type.clone(),
-                    data: Arc::from(data.as_str()),
-                };
-                if let Some(url) = replacements.get(&entry) {
-                    inline_data.insert("data".to_string(), Value::String(url.clone()));
+fn extract_inline_data_slots(node: &mut Value) -> Vec<ExtractedInlineDataSlot> {
+    fn walk(
+        node: &mut Value,
+        current_path: &mut Vec<JsonPathStep>,
+        slots: &mut Vec<ExtractedInlineDataSlot>,
+    ) {
+        match node {
+            Value::Object(map) => {
+                if let Some(Value::Object(inline_data)) = map.get_mut("inlineData") {
+                    let mime_type = inline_data
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let should_extract = mime_type.is_some()
+                        && inline_data
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .is_some_and(|data| !is_url_like(data));
+                    if should_extract {
+                        let taken = match inline_data.get_mut("data").map(std::mem::take) {
+                            Some(Value::String(data)) => data,
+                            _ => unreachable!("checked inlineData.data is string"),
+                        };
+                        let mut slot_path = Vec::with_capacity(current_path.len() + 2);
+                        slot_path.extend(current_path.iter().cloned());
+                        slot_path.push(JsonPathStep::Key("inlineData".to_string()));
+                        slot_path.push(JsonPathStep::Key("data".to_string()));
+                        slots.push(ExtractedInlineDataSlot {
+                            path: slot_path,
+                            mime_type: mime_type.expect("checked mimeType exists"),
+                            data: Arc::new(taken),
+                        });
+                    }
+                }
+
+                for (key, child) in map.iter_mut() {
+                    current_path.push(JsonPathStep::Key(key.clone()));
+                    walk(child, current_path, slots);
+                    current_path.pop();
                 }
             }
+            Value::Array(items) => {
+                for (index, child) in items.iter_mut().enumerate() {
+                    current_path.push(JsonPathStep::Index(index));
+                    walk(child, current_path, slots);
+                    current_path.pop();
+                }
+            }
+            _ => {}
+        }
+    }
 
-            for child in map.values_mut() {
-                patch_inline_data_urls(child, replacements);
-            }
-        }
-        Value::Array(items) => {
-            for child in items {
-                patch_inline_data_urls(child, replacements);
-            }
-        }
-        _ => {}
+    let mut current_path = Vec::new();
+    let mut slots = Vec::new();
+    walk(node, &mut current_path, &mut slots);
+    slots
+}
+
+fn set_value_at_path(root: &mut Value, path: &[JsonPathStep], value: Value) {
+    let mut current = root;
+    for step in path {
+        current = match (current, step) {
+            (Value::Object(map), JsonPathStep::Key(key)) => match map.get_mut(key) {
+                Some(next) => next,
+                None => return,
+            },
+            (Value::Array(items), JsonPathStep::Index(index)) => match items.get_mut(*index) {
+                Some(next) => next,
+                None => return,
+            },
+            _ => return,
+        };
+    }
+    *current = value;
+}
+
+fn write_string_to_paths(root: &mut Value, paths: &[Vec<JsonPathStep>], value: String) {
+    let Some((last, rest)) = paths.split_last() else {
+        return;
+    };
+    for path in rest {
+        set_value_at_path(root, path, Value::String(value.clone()));
+    }
+    set_value_at_path(root, last, Value::String(value));
+}
+
+fn restore_base64_to_paths(root: &mut Value, paths: &[Vec<JsonPathStep>], data: Arc<String>) {
+    let Some((last, rest)) = paths.split_last() else {
+        return;
+    };
+    for path in rest {
+        set_value_at_path(root, path, Value::String((*data).clone()));
+    }
+    set_value_at_path(root, last, Value::String(Arc::unwrap_or_clone(data)));
+}
+
+fn resolve_final_output_url(
+    config: &Config,
+    external_proxy_prefix: &str,
+    upload_result: &crate::upload::UploadResult,
+) -> String {
+    if !should_proxy_standard_output_url(config, &upload_result.provider)
+        || external_proxy_prefix.trim().is_empty()
+    {
+        upload_result.url.clone()
+    } else {
+        wrap_external_proxy_url(external_proxy_prefix, &upload_result.url)
     }
 }
 

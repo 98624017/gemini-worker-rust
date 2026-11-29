@@ -282,6 +282,154 @@ async fn output_url_response_streams_large_base64_without_runtime_spill() {
     assert!(uploaded.windows(4).any(|window| window == [7, 7, 7, 7]));
 }
 
+#[tokio::test]
+async fn finalize_output_urls_dedupes_identical_images_and_restores_originals_on_failure() {
+    use axum::http::StatusCode;
+    use std::sync::atomic::AtomicUsize;
+
+    let upload_count = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&upload_count);
+    let r2_server = Router::new().route(
+        "/{*path}",
+        put(move |_body: Bytes| {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::Relaxed);
+                StatusCode::OK
+            }
+        }),
+    );
+    let r2_addr = spawn_server(r2_server).await;
+
+    let mut config = rust_sync_proxy::test_config();
+    config.image_host_mode = "r2".to_string();
+    config.r2_endpoint = format!("http://{r2_addr}");
+    config.r2_bucket = "images".to_string();
+    config.r2_access_key_id = "key".to_string();
+    config.r2_secret_access_key = "secret".to_string();
+    config.r2_public_base_url = "https://img.example.com".to_string();
+    let uploader = rust_sync_proxy::upload::Uploader::new(reqwest::Client::new(), config.clone());
+    let runtime = rust_sync_proxy::test_blob_runtime(8 * 1024 * 1024);
+
+    // 相同 mimeType + data 只上传一次，不同 mimeType 分别上传。
+    let mut body = json!({
+        "candidates": [
+            {"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "AQID"}}]}},
+            {"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "AQID"}}]}},
+            {"content": {"parts": [{"inlineData": {"mimeType": "image/jpeg", "data": "AQID"}}]}}
+        ]
+    });
+    rust_sync_proxy::response_materialize::finalize_output_urls(
+        &mut body, &runtime, &uploader, &config,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(upload_count.load(Ordering::Relaxed), 2);
+    let url0 = body["candidates"][0]["content"]["parts"][0]["inlineData"]["data"]
+        .as_str()
+        .unwrap();
+    let url1 = body["candidates"][1]["content"]["parts"][0]["inlineData"]["data"]
+        .as_str()
+        .unwrap();
+    let url2 = body["candidates"][2]["content"]["parts"][0]["inlineData"]["data"]
+        .as_str()
+        .unwrap();
+    assert!(url0.starts_with("https://img.example.com/images/"));
+    assert_eq!(url0, url1);
+    assert_ne!(url0, url2);
+    assert!(url2.ends_with(".jpg"));
+
+    // 失败场景：单图快路径与多图去重路径都必须完整保留原 base64。
+    let failing_server = Router::new().route("/{*path}", put(|| async { StatusCode::BAD_GATEWAY }));
+    let failing_addr = spawn_server(failing_server).await;
+    config.r2_endpoint = format!("http://{failing_addr}");
+    let failing_uploader =
+        rust_sync_proxy::upload::Uploader::new(reqwest::Client::new(), config.clone());
+
+    let mut single_body = json!({
+        "candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "AQID"}}]}}]
+    });
+    rust_sync_proxy::response_materialize::finalize_output_urls(
+        &mut single_body,
+        &runtime,
+        &failing_uploader,
+        &config,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        single_body["candidates"][0]["content"]["parts"][0]["inlineData"]["data"],
+        "AQID"
+    );
+
+    let mut dup_fail_body = json!({
+        "candidates": [
+            {"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "AQID"}}]}},
+            {"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "AQID"}}]}}
+        ]
+    });
+    rust_sync_proxy::response_materialize::finalize_output_urls(
+        &mut dup_fail_body,
+        &runtime,
+        &failing_uploader,
+        &config,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        dup_fail_body["candidates"][0]["content"]["parts"][0]["inlineData"]["data"],
+        "AQID"
+    );
+    assert_eq!(
+        dup_fail_body["candidates"][1]["content"]["parts"][0]["inlineData"]["data"],
+        "AQID"
+    );
+}
+
+#[tokio::test]
+async fn finalize_output_urls_restores_original_base64_when_cancelled_mid_upload() {
+    for candidates in [
+        vec![json!({"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "AQID"}}]}})],
+        vec![
+            json!({"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "AQID"}}]}}),
+            json!({"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "BAUG"}}]}}),
+            json!({"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "AQID"}}]}}),
+        ],
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = rust_sync_proxy::test_config();
+        config.image_host_mode = "r2".to_string();
+        config.r2_endpoint = format!("http://{}", listener.local_addr().unwrap());
+        config.r2_bucket = "images".to_string();
+        config.r2_access_key_id = "key".to_string();
+        config.r2_secret_access_key = "secret".to_string();
+        config.r2_public_base_url = "https://img.example.com".to_string();
+
+        let uploader = rust_sync_proxy::upload::Uploader::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            config.clone(),
+        );
+        let runtime = rust_sync_proxy::test_blob_runtime(1024);
+        let mut body = json!({ "candidates": candidates });
+        let original = body.clone();
+
+        let _accepted = tokio::select! {
+            result = rust_sync_proxy::response_materialize::finalize_output_urls(
+                &mut body,
+                &runtime,
+                &uploader,
+                &config,
+            ) => {
+                panic!("materialization should stay pending until server responds: {result:?}");
+            }
+            accepted = listener.accept() => accepted.unwrap(),
+        };
+
+        assert_eq!(body, original);
+    }
+}
+
 async fn mock_legacy_upload(
     State(capture): State<UploadCapture>,
     _headers: HeaderMap,

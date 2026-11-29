@@ -158,7 +158,7 @@ impl DiskCache {
             let modified = entry.metadata()?.modified().unwrap_or(UNIX_EPOCH);
             entries.push((modified, stem.to_string(), meta.size_bytes));
         }
-        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        entries.sort_unstable_by_key(|(modified, _, _)| *modified);
         let mut index = DiskIndex {
             entries: LruCache::unbounded(),
             total_bytes: 0,
