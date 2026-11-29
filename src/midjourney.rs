@@ -61,6 +61,11 @@ pub(crate) struct Error {
     pub kind: &'static str,
     pub message: String,
     pub detail: Option<String>,
+    pub upstream_fields: Option<Box<UpstreamErrorFields>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct UpstreamErrorFields {
     pub business_code: Option<i64>,
     pub fail_reason: Option<String>,
 }
@@ -80,8 +85,7 @@ impl Error {
             kind,
             message: message.into(),
             detail: None,
-            business_code: None,
-            fail_reason: None,
+            upstream_fields: None,
         }
     }
 
@@ -96,8 +100,6 @@ impl Error {
     }
 
     pub(crate) fn upstream(status: StatusCode, stage: &'static str, body: &Value) -> Self {
-        let business_code = business_code(body);
-        let fail_reason = nonempty_string(body.get("failReason")).map(str::to_string);
         let details = [
             body.get("failReason"),
             body.get("description"),
@@ -110,7 +112,7 @@ impl Error {
         .filter_map(nonempty_string)
         .collect::<Vec<_>>();
         let detail = details.first().copied();
-        let mapped = classify_upstream_status(status, business_code, &details.join("\n"));
+        let mapped = classify_upstream_status(status, business_code(body), &details.join("\n"));
         let (kind, context) = match mapped {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 ("upstream_auth_failed", "Magic 上游鉴权失败")
@@ -128,7 +130,7 @@ impl Error {
             ),
             _ => ("upstream_request_failed", "Magic 上游任务请求失败"),
         };
-        let mut error = Self::new(
+        Self::new(
             mapped,
             "upstream",
             stage,
@@ -137,15 +139,15 @@ impl Error {
                 || context.to_string(),
                 |detail| format!("{context}：{detail}"),
             ),
-        );
-        error.business_code = business_code;
-        error.fail_reason = fail_reason;
-        error
+        )
+        .with_body(body)
     }
 
     fn with_body(mut self, body: &Value) -> Self {
-        self.business_code = business_code(body);
-        self.fail_reason = nonempty_string(body.get("failReason")).map(str::to_string);
+        self.upstream_fields = Some(Box::new(UpstreamErrorFields {
+            business_code: business_code(body),
+            fail_reason: nonempty_string(body.get("failReason")).map(str::to_string),
+        }));
         self
     }
 }

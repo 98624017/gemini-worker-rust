@@ -7,7 +7,7 @@ const MAX_CONSECUTIVE_UNKNOWN_STATES: usize = 18;
 const MAX_TASK_RESPONSE_BYTES: usize = 64 * 1024;
 
 struct ExchangeFailure {
-    response: Response,
+    response: Box<Response>,
     retryable: bool,
     retry_after: Duration,
 }
@@ -63,7 +63,7 @@ pub(super) async fn handle(
             ))
             .into_response()
         }
-        Ok(Err(response)) => response,
+        Ok(Err(response)) => *response,
         Err(_) => error_response(
             &entry,
             StatusCode::GATEWAY_TIMEOUT,
@@ -86,7 +86,7 @@ async fn execute(
     payload: Value,
     entry: &mut AdminLogEntry,
     cache_key: Option<&UpstreamBlockCacheKey>,
-) -> std::result::Result<(Vec<String>, i64), Response> {
+) -> std::result::Result<(Vec<String>, i64), Box<Response>> {
     entry.upstream_stage = "mai_token_submit".into();
     let submit_url = api_url(&resolved.base_url, None).map_err(|error| {
         error_response(
@@ -198,7 +198,7 @@ async fn task_result(
     entry: &AdminLogEntry,
     cache_key: Option<&UpstreamBlockCacheKey>,
     unknown_states: &mut usize,
-) -> std::result::Result<Option<(Vec<String>, i64)>, Response> {
+) -> std::result::Result<Option<(Vec<String>, i64)>, Box<Response>> {
     match crate::mai_token::parse_task_state(body).map_err(|error| {
         error_response(
             entry,
@@ -215,7 +215,7 @@ async fn task_result(
         TaskState::Unknown => {
             *unknown_states += 1;
             if *unknown_states >= MAX_CONSECUTIVE_UNKNOWN_STATES {
-                return Err(error_response(
+                return Err(Box::new(error_response(
                     entry,
                     StatusCode::BAD_GATEWAY,
                     "proxy",
@@ -225,7 +225,7 @@ async fn task_result(
                         resolved,
                         &state.config,
                     ),
-                ));
+                )));
             }
             Ok(None)
         }
@@ -246,7 +246,7 @@ async fn task_result(
                 resolved,
                 &state.config,
             );
-            Err(upstream_block_cache_json_error_response(
+            let response = upstream_block_cache_json_error_response(
                 StatusCode::BAD_GATEWAY,
                 error_body(
                     entry,
@@ -258,7 +258,8 @@ async fn task_result(
                 state.upstream_block_cache.as_ref(),
                 cache_key,
             )
-            .await)
+            .await;
+            Err(Box::new(response))
         }
     }
 }
@@ -284,8 +285,9 @@ async fn exchange(
             resolved,
             &state.config,
         );
+        let response = error_response(entry, status, "proxy", class.kind, class.message);
         ExchangeFailure {
-            response: error_response(entry, status, "proxy", class.kind, class.message),
+            response: Box::new(response),
             retryable,
             retry_after: POLL_INTERVAL,
         }
@@ -317,13 +319,13 @@ async fn exchange(
     {
         if bytes.len() + chunk.len() > MAX_TASK_RESPONSE_BYTES {
             return Err(ExchangeFailure {
-                response: error_response(
+                response: Box::new(error_response(
                     entry,
                     StatusCode::BAD_GATEWAY,
                     "proxy",
                     "upstream_response_too_large",
                     "上游图片任务响应过大，无法处理",
-                ),
+                )),
                 retryable: false,
                 retry_after,
             });
@@ -347,25 +349,25 @@ async fn exchange(
             content_type,
             bytes,
         );
-        if !entry.upstream_task_id.is_empty() {
-            if let Ok(value) = HeaderValue::from_str(&entry.upstream_task_id) {
-                response.headers_mut().insert("x-upstream-task-id", value);
-            }
+        if !entry.upstream_task_id.is_empty()
+            && let Ok(value) = HeaderValue::from_str(&entry.upstream_task_id)
+        {
+            response.headers_mut().insert("x-upstream-task-id", value);
         }
         return Err(ExchangeFailure {
-            response,
+            response: Box::new(response),
             retryable: !blocked && is_aiapidev_retryable_poll_status(status),
             retry_after,
         });
     }
     serde_json::from_slice(&bytes).map_err(|_| ExchangeFailure {
-        response: error_response(
+        response: Box::new(error_response(
             entry,
             StatusCode::BAD_GATEWAY,
             "proxy",
             "invalid_task_response",
             "上游图片任务响应不是有效 JSON",
-        ),
+        )),
         retryable: false,
         retry_after,
     })

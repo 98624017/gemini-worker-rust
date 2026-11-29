@@ -373,11 +373,13 @@ async fn error_response(
         "message": redact(&err.message, resolved, &state.config),
         "source": err.source, "stage": err.stage, "kind": err.kind,
     });
-    if let Some(code) = err.business_code {
-        error["business_code"] = json!(code);
-    }
-    if let Some(reason) = err.fail_reason {
-        error["failReason"] = json!(redact(&reason, resolved, &state.config));
+    if let Some(fields) = err.upstream_fields {
+        if let Some(code) = fields.business_code {
+            error["business_code"] = json!(code);
+        }
+        if let Some(reason) = fields.fail_reason {
+            error["failReason"] = json!(redact(&reason, resolved, &state.config));
+        }
     }
     if !entry.upstream_task_id.is_empty() {
         error["task_id"] = json!(entry.upstream_task_id);
