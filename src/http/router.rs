@@ -4196,7 +4196,7 @@ mod tests {
             ),
             (
                 "seedream-5.5",
-                "GZ-seedream-5.5-2K",
+                "seedream-5.5-2K",
                 "2K",
                 "1:1",
                 "image",
@@ -4204,7 +4204,7 @@ mod tests {
             ),
             (
                 "seedream-5.5",
-                "GZ-seedream-5.5-2K",
+                "seedream-5.5-2K",
                 "2K",
                 "16:9",
                 "images",
@@ -4212,7 +4212,7 @@ mod tests {
             ),
             (
                 "seedream-5.5",
-                "GZ-seedream-5.5-2K",
+                "seedream-5.5-2K",
                 "2K",
                 "9:16",
                 "reference_images",
