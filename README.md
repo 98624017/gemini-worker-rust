@@ -35,6 +35,7 @@
 | `grsai` | `grsai.com`、`*.grsai.com` | 同步单次请求到 `/v1/draw/nano-banana` |
 | `aiapidev` | `www.aiapipro.vip` | 创建任务并轮询结果 |
 | `mai-token` | 精确匹配 `api.mai-token.com` | OpenAI 请求中的 `seedream-5.5`、`doubao-seedream-5-0` 和 `seedream-5-pro` 均以 `seedream-5.5` 提交到 `/v1/videos` 并轮询 |
+| `doudou` | 精确匹配 `dou.7887.mom`，模型为 `seedream-5.5` | 提交图片请求并处理异步结果 |
 | `transparent` | 其他上游 | 保持现有 Gemini/OpenAI 透明转发 |
 
 `mai-token` 的调用方继续使用 `POST /v1/images/generations`，传入原有的
@@ -125,7 +126,7 @@ export MALLOC_CONF="background_thread:true,dirty_decay_ms:100,muzzy_decay_ms:100
 - `UPSTREAM_API_KEY`
   必填；为空时请求返回 `401`
 - `UPSTREAM_TIMEOUT_MS`
-  上游请求总超时；默认 `600000`。MAI Seedream 5.5 的请求体读取、任务提交与轮询共享此预算
+  上游请求总超时，默认 `600000`。MAI 和 DouDou Seedream 5.5 的请求体读取、任务提交与轮询共享此预算
 - `UPSTREAM_CONNECT_TIMEOUT_MS`
   连接上游阶段超时；默认 `30000`
 - `UPSTREAM_INSECURE_SKIP_VERIFY`
@@ -273,7 +274,7 @@ export MALLOC_CONF="background_thread:true,dirty_decay_ms:100,muzzy_decay_ms:100
 - `4GiB`: `inline=12MiB`，`request_hot=40MiB`，`global_hot=768MiB`
 - `8GiB`: `inline=16MiB`，`request_hot=64MiB`，`global_hot=1536MiB`
 
-R2 模式还需要：
+R2 模式和 DouDou 固定比例的图片交付需要以下配置：
 
 - `R2_ENDPOINT`
 - `R2_BUCKET`
@@ -307,6 +308,11 @@ R2 模式还需要：
   `size=1K/2K` 改为上游 `resolution`，参考图合并为 `images`，最多 10 张。调用方式见下方示例。
 - 上游 host 为 `888api.xin` 且模型为 `seedream-5.5` 时，文生图和参考图均同步提交到 JSON
   `/v1/images/generations`。代理将 `aspect_ratio` 换算为 2K 像素尺寸，最多接受 10 张 HTTPS 参考图。
+- 上游 host 为 `dou.7887.mom` 且模型为 `seedream-5.5` 时，提交 JSON 到
+  `/v1/images/generations`，固定请求 `quality=2K`，传递 `aspect_ratio`，最多接受 10 张参考图并统一为 `images`。
+  异步任务通过 `GET /v1/images/{id}` 等待完成。对下方 888API 尺寸表涵盖的八个固定比例，
+  代理按表等比缩放并居中裁切成 PNG，直接上传 R2，再通过 `data[].url` 返回成品地址。
+  这些比例在提交任务前校验 R2 配置。表外比例直接返回上游图片地址。
 - 其余 `POST /v1/images/generations` 请求包含参考图时，若上游 host 命中
   `OPENAI_IMAGE_EDITS_UPSTREAM_DOMAINS`，上游路径会改为 `/v1/images/edits`
   并转为 multipart；参考图字段兼容 `image`、`images`、`reference_images`

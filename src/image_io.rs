@@ -1,11 +1,15 @@
+use std::io::Cursor;
 use std::net::IpAddr;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 use bytes::{Bytes, BytesMut};
 use image::ExtendedColorType;
 use image::ImageEncoder;
 use image::ImageFormat;
+use image::ImageReader;
+use image::codecs::png::PngEncoder;
 use image::codecs::webp::WebPEncoder;
+use image::imageops::FilterType;
 use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder, SamplingFactor};
 use reqwest::header::CONTENT_TYPE;
 use url::Url;
@@ -20,6 +24,10 @@ pub const REQUEST_PNG_WEBP_OPTIMIZATION_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(15);
 pub const PNG_COMPRESSION_THRESHOLD_BYTES: usize = 15 * 1024 * 1024;
 pub const DEFAULT_JPEG_QUALITY: u8 = 97;
+
+const MAX_RESIZE_SOURCE_EDGE: u32 = 8192;
+const MAX_RESIZE_TARGET_EDGE: u32 = 4096;
+const MAX_RESIZE_DECODE_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct FetchedInlineData {
@@ -268,6 +276,61 @@ pub fn sniff_image_mime_type(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
+pub(crate) fn resize_to_png(input: Bytes, width: u32, height: u32) -> Result<Bytes> {
+    ensure!(
+        (1..=MAX_RESIZE_TARGET_EDGE).contains(&width)
+            && (1..=MAX_RESIZE_TARGET_EDGE).contains(&height),
+        "invalid output image dimensions"
+    );
+    let format = image::guess_format(&input)?;
+    ensure!(
+        matches!(
+            format,
+            ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP
+        ),
+        "unsupported image format"
+    );
+    let mut reader = ImageReader::with_format(Cursor::new(&input), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_RESIZE_SOURCE_EDGE);
+    limits.max_image_height = Some(MAX_RESIZE_SOURCE_EDGE);
+    limits.max_alloc = Some(MAX_RESIZE_DECODE_BYTES);
+    reader.limits(limits);
+    let mut image = reader.decode()?;
+    let (source_width, source_height) = (image.width(), image.height());
+    if (source_width, source_height) == (width, height) && format == ImageFormat::Png {
+        return Ok(input);
+    }
+    drop(input);
+
+    if (source_width, source_height) != (width, height) {
+        // 先裁切，避免极端长宽比产生过大的缩放中间图。
+        let scaled_edge = |edge: u32, numerator: u32, denominator: u32| {
+            let denominator = u64::from(denominator);
+            (u64::from(edge) * u64::from(numerator) + denominator / 2) / denominator
+        };
+        let crop_width =
+            scaled_edge(source_height, width, height).clamp(1, u64::from(source_width)) as u32;
+        let crop_height =
+            scaled_edge(source_width, height, width).clamp(1, u64::from(source_height)) as u32;
+        if (crop_width, crop_height) != (source_width, source_height) {
+            image = image.crop_imm(
+                (source_width - crop_width) / 2,
+                (source_height - crop_height) / 2,
+                crop_width,
+                crop_height,
+            );
+        }
+        if (crop_width, crop_height) != (width, height) {
+            image = image.resize_exact(width, height, FilterType::Lanczos3);
+        }
+    }
+
+    let mut encoded = Vec::new();
+    image.write_with_encoder(PngEncoder::new(&mut encoded))?;
+    Ok(Bytes::from(encoded))
+}
+
 pub fn maybe_compress_png_bytes(
     bytes: &[u8],
     mime_type: &str,
@@ -405,10 +468,65 @@ fn enforce_max_size_u64(actual: u64, limit: usize) -> Result<()> {
 mod tests {
     use std::io::Cursor;
 
+    use bytes::Bytes;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::{DynamicImage, ExtendedColorType, ImageEncoder, ImageFormat, Rgb, RgbImage};
+
     use super::{
         DEFAULT_JPEG_QUALITY, maybe_compress_png_bytes_with_options,
-        maybe_compress_png_bytes_with_threshold,
+        maybe_compress_png_bytes_with_threshold, resize_to_png,
     };
+
+    #[test]
+    fn resize_to_png_center_crops_supported_formats_to_exact_size() {
+        let image = DynamicImage::ImageRgb8(RgbImage::from_fn(120, 60, |x, _| {
+            Rgb(match x {
+                0..24 => [255, 0, 0],
+                24..96 => [0, 255, 0],
+                _ => [0, 0, 255],
+            })
+        }));
+        for format in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::WebP] {
+            let mut input = Vec::new();
+            image.write_to(Cursor::new(&mut input), format).unwrap();
+
+            let output = resize_to_png(Bytes::from(input), 30, 30).unwrap();
+            let decoded = image::load_from_memory_with_format(&output, ImageFormat::Png)
+                .unwrap()
+                .into_rgb8();
+            assert_eq!(decoded.dimensions(), (30, 30));
+            assert!(
+                decoded
+                    .pixels()
+                    .all(|pixel| pixel[0] < 64 && pixel[1] > 200 && pixel[2] < 64),
+                "uncropped edges from {format:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resize_to_png_keeps_matching_png_bytes() {
+        let mut input = Vec::new();
+        PngEncoder::new_with_quality(&mut input, CompressionType::Best, FilterType::NoFilter)
+            .write_image(&[255; 12], 2, 2, ExtendedColorType::Rgb8)
+            .unwrap();
+        let input = Bytes::from(input);
+
+        assert_eq!(resize_to_png(input.clone(), 2, 2).unwrap(), input);
+    }
+
+    #[test]
+    fn resize_to_png_rejects_invalid_or_oversized_images() {
+        let png_signature = Bytes::from_static(b"\x89PNG\r\n\x1a\n");
+        assert!(resize_to_png(png_signature, 2, 2).is_err());
+
+        let mut input = Vec::new();
+        let image = image::GrayImage::new(8193, 1);
+        image
+            .write_to(&mut Cursor::new(&mut input), ImageFormat::Png)
+            .unwrap();
+        assert!(resize_to_png(Bytes::from(input), 2, 2).is_err());
+    }
 
     #[test]
     fn large_png_can_be_reencoded_to_jpeg_when_compression_enabled() {

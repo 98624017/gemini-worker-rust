@@ -7,22 +7,37 @@ use url::Url;
 use crate::config::SUBAPI_IMAGE_HOST;
 
 const IMAGE_FIELD_ALIASES: [&str; 3] = ["reference_images", "images", "image"];
-const API888_SEEDREAM_SIZES: [(&str, &str); 8] = [
-    ("1:1", "2048x2048"),
-    ("3:4", "1728x2304"),
-    ("16:9", "2560x1440"),
-    ("4:3", "2304x1728"),
-    ("9:16", "1440x2560"),
-    ("2:3", "1664x2496"),
-    ("3:2", "2496x1664"),
-    ("21:9", "3024x1296"),
+const SEEDREAM_2K_SIZES: [(&str, (u32, u32)); 8] = [
+    ("1:1", (2048, 2048)),
+    ("3:4", (1728, 2304)),
+    ("16:9", (2560, 1440)),
+    ("4:3", (2304, 1728)),
+    ("9:16", (1440, 2560)),
+    ("2:3", (1664, 2496)),
+    ("3:2", (2496, 1664)),
+    ("21:9", (3024, 1296)),
 ];
+
+pub(crate) fn seedream_2k_dimensions(aspect_ratio: &str) -> Option<(u32, u32)> {
+    SEEDREAM_2K_SIZES
+        .iter()
+        .find_map(|&(ratio, dimensions)| (ratio == aspect_ratio).then_some(dimensions))
+}
+
 const AIAPIDEV_TIMESTAMP_FORMAT: &[FormatItem<'static>] =
     format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UploadedImage {
     pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TaskState {
+    Pending,
+    Unknown,
+    Completed(Vec<String>),
+    Failed(String),
 }
 
 pub fn normalize_request_body(body: Value, force_b64_json: bool) -> Result<Value> {
@@ -177,12 +192,12 @@ fn normalize_api888_seedream_55_request(object: &mut Map<String, Value>) -> Resu
     }) {
         return Err(anyhow!("请求包含 888API Seedream 5.5 不支持的字段"));
     }
-    object.insert("size".to_string(), Value::String(size.to_string()));
+    object.insert("size".to_string(), Value::String(size));
     object.entry("n".to_string()).or_insert(Value::from(1));
     Ok(())
 }
 
-fn api888_seedream_size(object: &Map<String, Value>) -> Result<&'static str> {
+fn api888_seedream_size(object: &Map<String, Value>) -> Result<String> {
     let pixels = match object.get("size") {
         None => None,
         Some(value) => {
@@ -203,13 +218,11 @@ fn api888_seedream_size(object: &Map<String, Value>) -> Result<&'static str> {
         None if pixels.is_none() => Some("1:1"),
         None => None,
     };
-    API888_SEEDREAM_SIZES
+    SEEDREAM_2K_SIZES
         .iter()
-        .find_map(|&(supported_ratio, supported_size)| {
-            (ratio.is_none_or(|ratio| ratio == supported_ratio)
-                && pixels.is_none_or(|size| size.eq_ignore_ascii_case(supported_size)))
-            .then_some(supported_size)
-        })
+        .filter(|&&(candidate, _)| ratio.is_none_or(|ratio| ratio == candidate))
+        .map(|&(_, (width, height))| format!("{width}x{height}"))
+        .find(|size| pixels.is_none_or(|pixels| pixels.eq_ignore_ascii_case(size)))
         .ok_or_else(|| anyhow!("size 和 aspect_ratio 必须对应 888API 支持的 2K 尺寸"))
 }
 

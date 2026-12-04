@@ -1,10 +1,45 @@
 use super::*;
-use crate::mai_token::TaskState;
+use crate::openai_image::TaskState;
+
+mod doudou_delivery;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_CONSECUTIVE_FAILURES: usize = 5;
 const MAX_CONSECUTIVE_UNKNOWN_STATES: usize = 18;
 const MAX_TASK_RESPONSE_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy)]
+pub(super) enum Protocol {
+    MaiToken,
+    DouDou,
+}
+
+impl Protocol {
+    fn stage(self, name: &str) -> String {
+        let prefix = match self {
+            Self::MaiToken => "mai_token",
+            Self::DouDou => "doudou",
+        };
+        format!("{prefix}_{name}")
+    }
+
+    fn api_url(self, base_url: &str, task_id: Option<&str>) -> Result<Url> {
+        let mut url = Url::parse(base_url).map_err(|_| anyhow!(MSG_UPSTREAM_URL_INVALID))?;
+        url.set_query(None);
+        url.set_fragment(None);
+        url.set_path(match (self, task_id) {
+            (Self::MaiToken, _) => "/v1/videos",
+            (Self::DouDou, None) => "/v1/images/generations",
+            (Self::DouDou, Some(_)) => "/v1/images",
+        });
+        if let Some(task_id) = task_id {
+            url.path_segments_mut()
+                .map_err(|_| anyhow!(MSG_UPSTREAM_URL_INVALID))?
+                .push(task_id);
+        }
+        Ok(url)
+    }
+}
 
 struct ExchangeFailure {
     response: Box<Response>,
@@ -13,6 +48,7 @@ struct ExchangeFailure {
 }
 
 pub(super) async fn handle(
+    protocol: Protocol,
     state: &AppState,
     resolved: &ResolvedUpstream,
     body: Value,
@@ -20,9 +56,17 @@ pub(super) async fn handle(
     cache_key: Option<&UpstreamBlockCacheKey>,
     deadline: tokio::time::Instant,
 ) -> (Response, AdminLogEntry) {
-    entry.upstream_mode = "mai-token".into();
-    entry.upstream_stage = "mai_token_validate_request".into();
-    let payload = match crate::mai_token::build_request_body(&body) {
+    entry.upstream_mode = match protocol {
+        Protocol::MaiToken => "mai-token",
+        Protocol::DouDou => "doudou",
+    }
+    .into();
+    entry.upstream_stage = protocol.stage("validate_request");
+    let payload = match protocol {
+        Protocol::MaiToken => crate::mai_token::build_request_body(&body),
+        Protocol::DouDou => crate::doudou::build_request_body(&body),
+    };
+    let payload = match payload {
         Ok(payload) => payload,
         Err(error) => {
             let response = error_response(
@@ -36,6 +80,27 @@ pub(super) async fn handle(
             return (response, entry);
         }
     };
+    let target_dimensions = match protocol {
+        Protocol::MaiToken => None,
+        Protocol::DouDou => payload["aspect_ratio"]
+            .as_str()
+            .and_then(crate::openai_image::seedream_2k_dimensions),
+    };
+    if target_dimensions.is_some()
+        && let Err(error) = state.config.validate_r2_upload()
+    {
+        entry.upstream_stage = protocol.stage("validate_delivery");
+        entry.error_detail = error.to_string();
+        let response = error_response(
+            &entry,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "proxy",
+            "r2_not_configured",
+            "DouDou 图片交付需要配置 R2",
+        );
+        entry.status_code = response.status().as_u16();
+        return (response, entry);
+    }
     if state.admin.is_some() {
         let logged = admin::sanitize_json_value_for_log(&payload);
         entry.request_upstream = redact(&logged.pretty, resolved, &state.config);
@@ -44,24 +109,35 @@ pub(super) async fn handle(
     let started = Instant::now();
     let result = tokio::time::timeout_at(
         deadline,
-        execute(state, resolved, payload, &mut entry, cache_key),
+        execute(protocol, state, resolved, payload, &mut entry, cache_key),
     )
     .await;
     entry.upstream_build_ms = started.elapsed().as_millis() as i64;
     let response = match result {
         Ok(Ok((urls, created))) => {
-            entry.upstream_stage = "mai_token_complete".into();
-            entry.error_detail.clear();
-            let images: Vec<_> = urls
-                .into_iter()
-                .map(|url| crate::openai_image::UploadedImage {
-                    url: build_openai_image_output_url(&state.config, "direct", &url),
-                })
-                .collect();
-            Json(crate::openai_image::build_response_payload_from_uploaded(
-                &images, created,
-            ))
-            .into_response()
+            let images = match target_dimensions {
+                Some(dimensions) => {
+                    doudou_delivery::materialize(state, &urls, dimensions, &mut entry, deadline)
+                        .await
+                }
+                None => Ok(urls
+                    .into_iter()
+                    .map(|url| crate::openai_image::UploadedImage {
+                        url: build_openai_image_output_url(&state.config, "direct", &url),
+                    })
+                    .collect()),
+            };
+            match images {
+                Ok(images) => {
+                    entry.upstream_stage = protocol.stage("complete");
+                    entry.error_detail.clear();
+                    Json(crate::openai_image::build_response_payload_from_uploaded(
+                        &images, created,
+                    ))
+                    .into_response()
+                }
+                Err(response) => *response,
+            }
         }
         Ok(Err(response)) => *response,
         Err(_) => error_response(
@@ -81,22 +157,25 @@ pub(super) async fn handle(
 }
 
 async fn execute(
+    protocol: Protocol,
     state: &AppState,
     resolved: &ResolvedUpstream,
     payload: Value,
     entry: &mut AdminLogEntry,
     cache_key: Option<&UpstreamBlockCacheKey>,
 ) -> std::result::Result<(Vec<String>, i64), Box<Response>> {
-    entry.upstream_stage = "mai_token_submit".into();
-    let submit_url = api_url(&resolved.base_url, None).map_err(|error| {
-        error_response(
-            entry,
-            StatusCode::BAD_GATEWAY,
-            "proxy",
-            "invalid_upstream_url",
-            &error.to_string(),
-        )
-    })?;
+    entry.upstream_stage = protocol.stage("submit");
+    let submit_url = protocol
+        .api_url(&resolved.base_url, None)
+        .map_err(|error| {
+            error_response(
+                entry,
+                StatusCode::BAD_GATEWAY,
+                "proxy",
+                "invalid_upstream_url",
+                &error.to_string(),
+            )
+        })?;
     let encoded = serde_json::to_vec(&payload).map_err(|_| {
         error_response(
             entry,
@@ -119,12 +198,16 @@ async fn execute(
     let submitted = exchange(state, resolved, request, entry, cache_key)
         .await
         .map_err(|failure| failure.response)?;
-    let task_id = crate::mai_token::task_id(&submitted);
+    let task_id = match protocol {
+        Protocol::MaiToken => crate::mai_token::task_id(&submitted),
+        Protocol::DouDou => crate::doudou::task_id(&submitted),
+    };
     if let Ok(task_id) = &task_id {
         entry.upstream_task_id = redact(task_id, resolved, &state.config);
     }
     let mut unknown_states = 0;
     if let Some(result) = task_result(
+        protocol,
         state,
         resolved,
         &submitted,
@@ -145,16 +228,18 @@ async fn execute(
             &error.to_string(),
         )
     })?;
-    entry.upstream_stage = "mai_token_poll".into();
-    let poll_url = api_url(&resolved.base_url, Some(&task_id)).map_err(|error| {
-        error_response(
-            entry,
-            StatusCode::BAD_GATEWAY,
-            "proxy",
-            "invalid_upstream_url",
-            &error.to_string(),
-        )
-    })?;
+    entry.upstream_stage = protocol.stage("poll");
+    let poll_url = protocol
+        .api_url(&resolved.base_url, Some(&task_id))
+        .map_err(|error| {
+            error_response(
+                entry,
+                StatusCode::BAD_GATEWAY,
+                "proxy",
+                "invalid_upstream_url",
+                &error.to_string(),
+            )
+        })?;
     let mut failures = 0;
     tokio::time::sleep(POLL_INTERVAL).await;
     loop {
@@ -166,6 +251,7 @@ async fn execute(
             Ok(body) => {
                 failures = 0;
                 if let Some(result) = task_result(
+                    protocol,
                     state,
                     resolved,
                     &body,
@@ -192,6 +278,7 @@ async fn execute(
 }
 
 async fn task_result(
+    protocol: Protocol,
     state: &AppState,
     resolved: &ResolvedUpstream,
     body: &Value,
@@ -199,7 +286,11 @@ async fn task_result(
     cache_key: Option<&UpstreamBlockCacheKey>,
     unknown_states: &mut usize,
 ) -> std::result::Result<Option<(Vec<String>, i64)>, Box<Response>> {
-    match crate::mai_token::parse_task_state(body).map_err(|error| {
+    let task_state = match protocol {
+        Protocol::MaiToken => crate::mai_token::parse_task_state(body),
+        Protocol::DouDou => crate::doudou::parse_task_state(body),
+    };
+    match task_state.map_err(|error| {
         error_response(
             entry,
             StatusCode::BAD_GATEWAY,
@@ -235,10 +326,14 @@ async fn task_result(
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs() as i64;
-            Ok(Some((
-                urls,
-                crate::openai_image::extract_created_timestamp(body, now),
-            )))
+            let created = match protocol {
+                Protocol::MaiToken => crate::openai_image::extract_created_timestamp(body, now),
+                Protocol::DouDou => body
+                    .get("created_at")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_else(|| crate::openai_image::extract_created_timestamp(body, now)),
+            };
+            Ok(Some((urls, created)))
         }
         TaskState::Failed(message) => {
             let message = redact(
@@ -371,19 +466,6 @@ async fn exchange(
         retryable: false,
         retry_after,
     })
-}
-
-fn api_url(base_url: &str, task_id: Option<&str>) -> Result<Url> {
-    let mut url = Url::parse(base_url).map_err(|_| anyhow!(MSG_UPSTREAM_URL_INVALID))?;
-    url.set_query(None);
-    url.set_fragment(None);
-    url.set_path("/v1/videos");
-    if let Some(task_id) = task_id {
-        url.path_segments_mut()
-            .map_err(|_| anyhow!(MSG_UPSTREAM_URL_INVALID))?
-            .push(task_id);
-    }
-    Ok(url)
 }
 
 fn error_body(

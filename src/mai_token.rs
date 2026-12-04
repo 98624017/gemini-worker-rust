@@ -2,6 +2,8 @@ use anyhow::{Result, anyhow};
 use serde_json::{Map, Value};
 use url::Url;
 
+pub use crate::openai_image::TaskState;
+
 pub const MAX_REFERENCE_IMAGES: usize = 10;
 
 const MODEL: &str = "seedream-5.5";
@@ -9,14 +11,6 @@ const SUPPORTED_MODELS: [&str; 3] = [MODEL, "doubao-seedream-5-0", "seedream-5-p
 const ALLOWED_RATIOS: [&str; 11] = [
     "1:1", "16:9", "9:16", "4:3", "3:4", "5:4", "4:5", "3:2", "2:3", "21:9", "auto",
 ];
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TaskState {
-    Pending,
-    Unknown,
-    Completed(Vec<String>),
-    Failed(String),
-}
 
 pub fn is_seedream_55_request(body: &Value) -> bool {
     body.get("model")

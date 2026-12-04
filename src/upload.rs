@@ -1,3 +1,4 @@
+use std::fmt::{Display, Formatter};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -10,9 +11,9 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use rand::Rng;
-use reqwest::Body;
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, USER_AGENT};
 use reqwest::multipart::{Form, Part};
+use reqwest::{Body, StatusCode};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -62,6 +63,25 @@ pub struct UploadResult {
     pub url: String,
     pub provider: String,
 }
+
+#[derive(Debug)]
+pub(crate) struct R2PutStatusError {
+    pub(crate) status: StatusCode,
+    body: String,
+}
+
+impl Display for R2PutStatusError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "r2 put object failed: status {}: {}",
+            self.status,
+            self.body.trim()
+        )
+    }
+}
+
+impl std::error::Error for R2PutStatusError {}
 
 #[derive(Clone)]
 pub struct Uploader {
@@ -261,7 +281,11 @@ impl Uploader {
         Ok(parsed.data)
     }
 
-    async fn upload_r2_bytes(&self, data: Bytes, mime_type: &str) -> Result<UploadResult> {
+    pub(crate) async fn upload_r2_bytes(
+        &self,
+        data: Bytes,
+        mime_type: &str,
+    ) -> Result<UploadResult> {
         let endpoint = Url::parse(&self.config.r2_endpoint)?;
         let now = OffsetDateTime::now_utc();
         let key = build_r2_object_key(
@@ -302,11 +326,7 @@ impl Uploader {
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "r2 put object failed: status {}: {}",
-                status,
-                body.trim()
-            ));
+            return Err(R2PutStatusError { status, body }.into());
         }
 
         Ok(UploadResult {

@@ -15,6 +15,8 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
+mod doudou;
+
 const TIMER_TICK: Duration = Duration::from_millis(1);
 const PROXY_PREFIX: &str = "https://proxy.example/base/proxy/image?url=";
 const EXTERNAL_PROXY_PREFIX: &str = "https://external.example/base/proxy/image?url=";
@@ -117,6 +119,8 @@ impl Harness {
             .no_proxy()
             .resolve("api.mai-token.com", upstream_addr)
             .resolve("api.mai-token.com.evil.example", upstream_addr)
+            .resolve("dou.7887.mom", upstream_addr)
+            .resolve("dou.7887.mom.evil.example", upstream_addr)
             .resolve("other.example", upstream_addr)
             .build()
             .unwrap();

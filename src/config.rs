@@ -353,6 +353,25 @@ impl Config {
         Ok(config)
     }
 
+    pub(crate) fn validate_r2_upload(&self) -> Result<()> {
+        for (name, value) in [
+            ("R2_ENDPOINT", self.r2_endpoint.as_str()),
+            ("R2_BUCKET", self.r2_bucket.as_str()),
+            ("R2_ACCESS_KEY_ID", self.r2_access_key_id.as_str()),
+            ("R2_SECRET_ACCESS_KEY", self.r2_secret_access_key.as_str()),
+            ("R2_PUBLIC_BASE_URL", self.r2_public_base_url.as_str()),
+        ] {
+            if value.trim().is_empty() {
+                return Err(anyhow!("{name} is required for R2 uploads"));
+            }
+        }
+
+        parse_http_base_url(&self.r2_endpoint, "R2_ENDPOINT")
+            .map_err(|err| anyhow!("R2_ENDPOINT is invalid: {err}"))?;
+        parse_http_base_url(&self.r2_public_base_url, "R2_PUBLIC_BASE_URL")?;
+        Ok(())
+    }
+
     pub fn resolved_external_image_proxy_prefix(&self) -> String {
         let external_prefix = self.external_image_proxy_prefix.trim();
         if !external_prefix.is_empty() {
@@ -429,35 +448,12 @@ pub fn blob_budget_defaults_for_memory(memory_bytes: u64) -> BlobBudgetDefaults 
 
 fn validate(config: &Config) -> Result<()> {
     match config.image_host_mode.as_str() {
-        "" | "legacy" | "r2" | "r2_then_legacy" => {}
-        other => {
-            return Err(anyhow!(
-                "IMAGE_HOST_MODE must be one of legacy, r2, r2_then_legacy, got {other}"
-            ));
-        }
+        "" | "legacy" => Ok(()),
+        "r2" | "r2_then_legacy" => config.validate_r2_upload(),
+        other => Err(anyhow!(
+            "IMAGE_HOST_MODE must be one of legacy, r2, r2_then_legacy, got {other}"
+        )),
     }
-
-    if matches!(config.image_host_mode.as_str(), "r2" | "r2_then_legacy") {
-        for (name, value) in [
-            ("R2_ENDPOINT", config.r2_endpoint.as_str()),
-            ("R2_BUCKET", config.r2_bucket.as_str()),
-            ("R2_ACCESS_KEY_ID", config.r2_access_key_id.as_str()),
-            ("R2_SECRET_ACCESS_KEY", config.r2_secret_access_key.as_str()),
-            ("R2_PUBLIC_BASE_URL", config.r2_public_base_url.as_str()),
-        ] {
-            if value.trim().is_empty() {
-                return Err(anyhow!(
-                    "{name} is required when IMAGE_HOST_MODE is r2 or r2_then_legacy"
-                ));
-            }
-        }
-
-        parse_http_base_url(&config.r2_endpoint, "R2_ENDPOINT")
-            .map_err(|err| anyhow!("R2_ENDPOINT is invalid: {err}"))?;
-        parse_http_base_url(&config.r2_public_base_url, "R2_PUBLIC_BASE_URL")?;
-    }
-
-    Ok(())
 }
 
 fn parse_port(raw: &str) -> Option<u16> {

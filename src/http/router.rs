@@ -42,7 +42,7 @@ use crate::upstream_block_cache::{
     classify_blockable_upstream_error, copyright_violation_message,
 };
 
-mod mai_token;
+mod image_tasks;
 mod midjourney;
 
 #[cfg(test)]
@@ -50,7 +50,7 @@ mod ai666_tests;
 #[cfg(test)]
 mod api888_tests;
 #[cfg(test)]
-mod mai_token_tests;
+mod image_tasks_tests;
 #[cfg(test)]
 mod midjourney_tests;
 
@@ -1723,10 +1723,20 @@ async fn forward_openai_image_request(
         build_request_cache_tracking(state.admin.as_ref().map(|admin| admin.stats()));
     let provider = resolve_provider(&resolved.base_url);
 
-    if provider.kind() == ProviderKind::MaiToken
+    let image_task_protocol = if provider.kind() == ProviderKind::MaiToken
         && crate::mai_token::is_seedream_55_request(&request_body)
     {
-        return Ok(mai_token::handle(
+        Some(image_tasks::Protocol::MaiToken)
+    } else if crate::provider::is_doudou_base_url(&resolved.base_url)
+        && crate::doudou::is_seedream_55_request(&request_body)
+    {
+        Some(image_tasks::Protocol::DouDou)
+    } else {
+        None
+    };
+    if let Some(protocol) = image_task_protocol {
+        return Ok(image_tasks::handle(
+            protocol,
             &state,
             &resolved,
             request_body,
@@ -2407,9 +2417,7 @@ async fn handle_openai_image_response(
                     })?;
                 prepared_items.push(PreparedOpenAiImageItem::Decoded {
                     bytes,
-                    mime_type: detected_mime_type
-                        .map(str::to_string)
-                        .unwrap_or(mime_type),
+                    mime_type: detected_mime_type.map(str::to_string).unwrap_or(mime_type),
                 });
                 if multi_item {
                     tokio::task::yield_now().await;
@@ -4194,22 +4202,8 @@ mod tests {
                 "image",
                 2,
             ),
-            (
-                "seedream-5.5",
-                "seedream-5.5-2K",
-                "2K",
-                "1:1",
-                "image",
-                2,
-            ),
-            (
-                "seedream-5.5",
-                "seedream-5.5-2K",
-                "2K",
-                "16:9",
-                "images",
-                2,
-            ),
+            ("seedream-5.5", "seedream-5.5-2K", "2K", "1:1", "image", 2),
+            ("seedream-5.5", "seedream-5.5-2K", "2K", "16:9", "images", 2),
             (
                 "seedream-5.5",
                 "seedream-5.5-2K",
