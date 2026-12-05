@@ -141,6 +141,53 @@ fn ai666_seedream_55_uses_legacy_resolution_without_replacing_native_size() {
 }
 
 #[test]
+fn ai666_seedream_55_maps_2k_to_fixed_pixel_sizes() {
+    for (fields, resolution, size) in [
+        (
+            json!({"size": "2k", "aspect_ratio": "3:2"}),
+            "2K",
+            Some("2496x1664"),
+        ),
+        (
+            json!({"output_resolution": "2K", "aspect_ratio": "21:9"}),
+            "2K",
+            Some("3024x1296"),
+        ),
+        (json!({"resolution": " 2k "}), "2K", Some("2048x2048")),
+        (
+            json!({"resolution": "2K", "size": "4:3", "aspect_ratio": "3:2"}),
+            "2K",
+            Some("4:3"),
+        ),
+        (
+            json!({"resolution": "2K", "size": "2500x1600"}),
+            "2K",
+            Some("2500x1600"),
+        ),
+        (json!({"size": "1K", "aspect_ratio": "3:2"}), "1K", None),
+        (json!({"size": "2K", "aspect_ratio": "4:5"}), "2K", None),
+    ] {
+        let mut request = fields.clone();
+        request["model"] = json!("seedream-5.5");
+        request["prompt"] = json!("geometric pattern");
+        let body = rust_sync_proxy::openai_image::normalize_request_body_for_upstream(
+            request,
+            false,
+            "https://us.ai666.live",
+        )
+        .unwrap();
+        assert_eq!(body["resolution"], resolution, "{fields}");
+        assert_eq!(
+            body.get("size").and_then(|value| value.as_str()),
+            size,
+            "{fields}"
+        );
+        assert_eq!(body.get("aspect_ratio"), fields.get("aspect_ratio"));
+        assert!(body.get("output_resolution").is_none());
+    }
+}
+
+#[test]
 fn ai666_seedream_55_rejects_unsupported_resolution_and_count() {
     for (field, value) in [
         ("size", json!("4k")),
@@ -162,11 +209,16 @@ fn ai666_seedream_55_rejects_unsupported_resolution_and_count() {
 }
 
 #[test]
-fn ai666_seedream_55_preserves_other_models_and_hosts() {
-    for (base_url, model) in [
-        ("https://us.ai666.live", "other-model"),
-        ("https://us.ai666.live.example.com", "seedream-5.5"),
-        ("https://ai666.live", "seedream-5.5"),
+fn ai666_seedream_url_exception_requires_matching_host_and_prefix() {
+    for (base_url, model, response_format) in [
+        ("https://us.ai666.live", "doubao-seedream-5-0", "url"),
+        ("https://us.ai666.live", "other-model", "b64_json"),
+        (
+            "https://us.ai666.live.example.com",
+            "seedream-5.5",
+            "b64_json",
+        ),
+        ("https://ai666.live", "seedream-5.5", "b64_json"),
     ] {
         let request = json!({
             "model": model,
@@ -175,13 +227,13 @@ fn ai666_seedream_55_preserves_other_models_and_hosts() {
             "image": ["https://img.example/reference.png"],
             "response_format": "url",
         });
+        let mut expected = request.clone();
+        expected["response_format"] = json!(response_format);
         let normalized = rust_sync_proxy::openai_image::normalize_request_body_for_upstream(
-            request.clone(),
-            false,
-            base_url,
+            request, true, base_url,
         )
         .unwrap();
-        assert_eq!(normalized, request);
+        assert_eq!(normalized, expected, "{base_url} {model}");
     }
 }
 

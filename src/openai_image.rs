@@ -78,6 +78,7 @@ pub fn normalize_request_body_for_upstream(
     force_b64_json: bool,
     base_url: &str,
 ) -> Result<Value> {
+    let force_b64_json = force_b64_json && !is_ai666_seedream_family_request(base_url, &body);
     let mut body = normalize_request_body(body, force_b64_json)?;
     if Url::parse(base_url).is_ok_and(|url| url.host_str() == Some(SUBAPI_IMAGE_HOST))
         && let Some(object) = body.as_object_mut()
@@ -124,6 +125,16 @@ pub fn normalize_request_body_for_upstream(
         }
     }
     Ok(body)
+}
+
+pub(crate) fn is_ai666_seedream_family_request(base_url: &str, body: &Value) -> bool {
+    body.get("model")
+        .and_then(Value::as_str)
+        .is_some_and(|model| {
+            let model = model.trim();
+            model.starts_with("seedream-") || model.starts_with("doubao-seedream-")
+        })
+        && crate::provider::is_ai666_base_url(base_url)
 }
 
 pub(crate) fn is_ai666_seedream_55_request(base_url: &str, body: &Value) -> bool {
@@ -270,8 +281,36 @@ fn normalize_ai666_seedream_55_request(object: &mut Map<String, Value>) -> Resul
             "resolution".to_string(),
             Value::String(resolution.to_string()),
         );
+        // AI666 的独立 aspect_ratio 不保证生效，2K 固定比例改用显式像素尺寸。
+        if resolution == "2K" && !object.contains_key("size") {
+            let ratio = object
+                .get("aspect_ratio")
+                .map_or(Some("1:1"), Value::as_str);
+            if let Some((width, height)) = ratio.map(str::trim).and_then(seedream_2k_dimensions) {
+                object.insert(
+                    "size".to_string(),
+                    Value::String(format!("{width}x{height}")),
+                );
+            }
+        }
     }
     Ok(())
+}
+
+pub(crate) fn ai666_seedream_2k_output_dimensions(body: &Value) -> Option<(u32, u32)> {
+    if body.get("resolution")?.as_str()? != "2K" {
+        return None;
+    }
+    let size = body.get("size")?.as_str()?.trim();
+    if let Some(dimensions) = seedream_2k_dimensions(size) {
+        return Some(dimensions);
+    }
+    let (width, height) = size.split_once(['x', 'X'])?;
+    let dimensions = (width.parse::<u32>().ok()?, height.parse::<u32>().ok()?);
+    SEEDREAM_2K_SIZES
+        .iter()
+        .any(|&(_, candidate)| candidate == dimensions)
+        .then_some(dimensions)
 }
 
 pub fn build_fixed_usage() -> Value {

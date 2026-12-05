@@ -274,7 +274,7 @@ export MALLOC_CONF="background_thread:true,dirty_decay_ms:100,muzzy_decay_ms:100
 - `4GiB`: `inline=12MiB`，`request_hot=40MiB`，`global_hot=768MiB`
 - `8GiB`: `inline=16MiB`，`request_hot=64MiB`，`global_hot=1536MiB`
 
-R2 模式和 DouDou 固定比例的图片交付需要以下配置：
+R2 模式和 DouDou、AI666 固定比例的 2K 图片交付需要以下配置：
 
 - `R2_ENDPOINT`
 - `R2_BUCKET`
@@ -304,8 +304,12 @@ R2 模式和 DouDou 固定比例的图片交付需要以下配置：
   `seedream-5.5` 固定改写为 `seedream-5.5-2K`，不依赖 `size`；已有上游模型名保持不变。
   参考图字段 `image`、`images`、`reference_images` 合并后统一发送为 `images`，
   未传参考图时不添加该字段。本层默认最多接受 6 张参考图；天悦和 MAI Seedream 5.5 渠道各自最多接受 10 张。
+- 上游 host 为 `us.ai666.live` 且模型以 `seedream-` 或 `doubao-seedream-` 开头时，
+  以 JSON 发送到 `/v1/images/generations`，`response_format` 为 `url`。
+  此规则优先于 `OPENAI_IMAGE_EDITS_UPSTREAM_DOMAINS` 和 `OPENAI_IMAGE_B64_JSON_UPSTREAM_DOMAINS`。
 - 上游 host 为 `us.ai666.live` 且模型为 `seedream-5.5` 时，复用同步图片接口：
-  `size=1K/2K` 改为上游 `resolution`，参考图合并为 `images`，最多 10 张。调用方式见下方示例。
+  `size=1K/2K` 改为上游 `resolution`，参考图合并为 `images`，最多 10 张。
+  2K 固定比例按下方共享尺寸表发送像素 `size`，出图后校准为对应的 PNG 尺寸并上传 R2。
 - 上游 host 为 `888api.xin` 且模型为 `seedream-5.5` 时，文生图和参考图均同步提交到 JSON
   `/v1/images/generations`。代理将 `aspect_ratio` 换算为 2K 像素尺寸，最多接受 10 张 HTTPS 参考图。
 - 上游 host 为 `dou.7887.mom` 且模型为 `seedream-5.5` 时，提交 JSON 到
@@ -343,9 +347,11 @@ curl --fail-with-body --silent --show-error \
 
 也可用 `UPSTREAM_BASE_URL=https://us.ai666.live` 和 `UPSTREAM_API_KEY` 设置默认上游。
 文生图可省略参考图或传空数组；`image`、`images`、`reference_images` 只接受 HTTP(S) URL 数组。
-清晰度优先级为 `resolution`、`size=1K/2K`、`output_resolution`；像素或比例格式的 `size` 和独立的 `aspect_ratio` 保留。
+清晰度优先级依次为 `resolution`、`size=1K/2K`、`output_resolution`。传入的像素或比例格式 `size` 原样保留。
+未提供原生 `size` 的 2K 请求按 `aspect_ratio` 查共享尺寸表，缺省比例取 `1:1`。
 该模型只支持 1K、2K，且每次只返回一张图。`seed`、`watermark` 等未在 [上游图片文档](https://us.ai666.live/docs#image)承诺的字段不保证生效。
-成功时仍返回 `created`、`data[].url` 和固定兼容 `usage`，图片 URL 沿用代理现有包装规则。
+成功时返回 `created`、`data[].url` 和固定兼容 `usage`。
+匹配共享尺寸表的 2K 请求在提交前校验 R2 配置，`data[].url` 返回对齐后的成品地址。1K 和表外尺寸沿用原有交付规则。
 
 ### 888API Seedream 5.5
 

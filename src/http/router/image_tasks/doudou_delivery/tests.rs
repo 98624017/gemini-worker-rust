@@ -58,15 +58,16 @@ async fn resized_png_is_uploaded_to_r2_in_legacy_host_mode() {
     ))
     .unwrap();
     let uploader = Uploader::new(client.clone(), config.clone());
-    let result = fetch_and_upload(
-        &client,
-        &uploader,
-        &config,
-        source,
+    let downloaded = seedream_delivery::download_with_client(&client, &config, source)
+        .await
+        .unwrap();
+    let resized = seedream_delivery::resize(
+        downloaded,
         crate::openai_image::seedream_2k_dimensions("3:2").unwrap(),
-        &mut AdminLogEntry::default(),
     )
-    .await;
+    .await
+    .unwrap();
+    let result = seedream_delivery::upload(&uploader, &config, resized).await;
     server.abort();
     let result = result.unwrap();
 
@@ -81,17 +82,4 @@ async fn resized_png_is_uploaded_to_r2_in_legacy_host_mode() {
     let key = uri.path().strip_prefix("/doudou-results/").unwrap();
     assert!(key.ends_with(".png"));
     assert_eq!(result.url, format!("https://images.example.test/{key}"));
-}
-
-#[test]
-fn asset_url_requires_the_doudou_https_host() {
-    assert!(parse_asset_url("https://api.7887.mom/source.png").is_ok());
-    for source in [
-        "http://api.7887.mom/source.png",
-        "https://api.7887.mom.example.test/source.png",
-        "https://api.7887.mom:8443/source.png",
-        "https://user@api.7887.mom/source.png",
-    ] {
-        assert!(parse_asset_url(source).is_err(), "accepted {source}");
-    }
 }

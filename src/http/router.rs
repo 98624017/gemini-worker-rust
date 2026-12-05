@@ -44,6 +44,7 @@ use crate::upstream_block_cache::{
 
 mod image_tasks;
 mod midjourney;
+mod seedream_delivery;
 
 #[cfg(test)]
 mod ai666_tests;
@@ -63,6 +64,7 @@ const AIAPIDEV_MAX_CONSECUTIVE_POLL_FAILURES: usize = 5;
 const MAX_OPENAI_REFERENCE_IMAGES: usize = 6;
 const MAX_TIANYUE_OPENAI_REFERENCE_IMAGES: usize = 10;
 const MAX_AI666_SEEDREAM_REFERENCE_IMAGES: usize = 10;
+const AI666_SEEDREAM_ASSET_HOST: &str = "us-asset.ai666.live";
 const MAX_API888_SEEDREAM_REFERENCE_IMAGES: usize = 10;
 const OPENAI_IMAGE_REFERENCE_FIELDS: [&str; 3] = ["image", "images", "reference_images"];
 const MSG_INVALID_REQUEST_JSON: &str = "请求内容不是有效的 JSON，请检查后再试";
@@ -1749,9 +1751,11 @@ async fn forward_openai_image_request(
 
     let is_api888_seedream =
         crate::openai_image::is_api888_seedream_55_request(&resolved.base_url, &request_body);
+    let is_ai666_seedream =
+        crate::openai_image::is_ai666_seedream_55_request(&resolved.base_url, &request_body);
     let max_reference_images = if crate::provider::is_tianyue_base_url(&resolved.base_url) {
         MAX_TIANYUE_OPENAI_REFERENCE_IMAGES
-    } else if crate::openai_image::is_ai666_seedream_55_request(&resolved.base_url, &request_body) {
+    } else if is_ai666_seedream {
         MAX_AI666_SEEDREAM_REFERENCE_IMAGES
     } else if is_api888_seedream {
         MAX_API888_SEEDREAM_REFERENCE_IMAGES
@@ -1772,6 +1776,25 @@ async fn forward_openai_image_request(
             &error_message,
             "validate_request",
             "too_many_reference_images",
+        );
+        return Ok((response, admin_entry));
+    }
+    let ai666_dimensions = if is_ai666_seedream {
+        crate::openai_image::ai666_seedream_2k_output_dimensions(&request_body)
+    } else {
+        None
+    };
+    if ai666_dimensions.is_some()
+        && let Err(error) = state.config.validate_r2_upload()
+    {
+        let message = "AI666 2K 图片交付需要配置 R2";
+        admin_entry.status_code = StatusCode::SERVICE_UNAVAILABLE.as_u16();
+        admin_entry.error_detail = error.to_string();
+        let response = proxy_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            message,
+            "ai666_validate_delivery",
+            "r2_not_configured",
         );
         return Ok((response, admin_entry));
     }
@@ -1819,6 +1842,7 @@ async fn forward_openai_image_request(
     }
 
     if !is_api888_seedream
+        && !crate::openai_image::is_ai666_seedream_family_request(&resolved.base_url, &request_body)
         && state
             .config
             .should_use_openai_image_edits_for_upstream(&resolved.base_url)
@@ -1865,6 +1889,7 @@ async fn forward_openai_image_request(
             state.config.as_ref(),
             state.upstream_block_cache.as_ref(),
             block_cache_key.as_ref(),
+            None,
         )
         .await
         .map_err(|err| ForwardRequestFailure::new(err, admin_entry.clone()))?;
@@ -1902,15 +1927,33 @@ async fn forward_openai_image_request(
         .map(|value| value.image_urls.clone())
         .unwrap_or_default();
 
-    let (response, response_durations) = handle_openai_image_response(
+    let handle = handle_openai_image_response(
         upstream_response,
         state.uploader.as_ref(),
         state.config.as_ref(),
         state.upstream_block_cache.as_ref(),
         block_cache_key.as_ref(),
-    )
-    .await
-    .map_err(|err| ForwardRequestFailure::new(err, admin_entry.clone()))?;
+        ai666_dimensions,
+    );
+    let handled = if ai666_dimensions.is_some() {
+        match tokio::time::timeout_at(deadline, handle).await {
+            Ok(result) => result,
+            Err(_) => {
+                admin_entry.status_code = StatusCode::GATEWAY_TIMEOUT.as_u16();
+                let response = proxy_error_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "AI666 图片交付超时，请核对已生成的任务",
+                    "ai666_delivery",
+                    "image_delivery_timeout",
+                );
+                return Ok((response, admin_entry));
+            }
+        }
+    } else {
+        handle.await
+    };
+    let (response, response_durations) =
+        handled.map_err(|err| ForwardRequestFailure::new(err, admin_entry.clone()))?;
     admin_entry.status_code = response.status().as_u16();
     admin_entry.response_process_ms = response_durations.response_process_ms;
     admin_entry.upload_ms = response_durations.upload_ms;
@@ -2319,6 +2362,7 @@ async fn handle_openai_image_response(
     config: &Config,
     block_cache: Option<&Arc<UpstreamBlockCache>>,
     block_cache_key: Option<&UpstreamBlockCacheKey>,
+    ai666_dimensions: Option<(u32, u32)>,
 ) -> Result<(Response, ResponseStageDurations)> {
     let response_started = Instant::now();
     let status = upstream_response.status();
@@ -2371,6 +2415,15 @@ async fn handle_openai_image_response(
     })?;
     drop(body_bytes);
     let image_items = extract_openai_image_items(&mut upstream_body)?;
+    if ai666_dimensions.is_some() && image_items.len() != 1 {
+        return Err(StructuredProxyError::new(
+            "AI666 单图任务必须返回一张图片",
+            "ai666_validate_image",
+            "invalid_image_count",
+            format!("expected one AI666 image, got {}", image_items.len()),
+        )
+        .into());
+    }
 
     enum PreparedOpenAiImageItem {
         Decoded {
@@ -2429,11 +2482,60 @@ async fn handle_openai_image_response(
         }
     }
 
+    if let Some(dimensions) = ai666_dimensions {
+        let prepared = prepared_items
+            .pop()
+            .expect("the AI666 response contains one prepared image");
+        let bytes = match prepared {
+            PreparedOpenAiImageItem::Decoded { bytes, .. } => bytes,
+            PreparedOpenAiImageItem::Url(url) => {
+                seedream_delivery::download(config, &url, AI666_SEEDREAM_ASSET_HOST)
+                    .await
+                    .map_err(|error| {
+                        StructuredProxyError::new(
+                            "下载 AI666 原图失败",
+                            "ai666_fetch_result",
+                            "image_delivery_failed",
+                            error.to_string(),
+                        )
+                    })?
+            }
+        };
+        let png = seedream_delivery::resize(bytes, dimensions)
+            .await
+            .map_err(|error| {
+                StructuredProxyError::new(
+                    "AI666 图片尺寸对齐失败",
+                    "ai666_resize_result",
+                    "image_delivery_failed",
+                    error.to_string(),
+                )
+            })?;
+        prepared_items.push(PreparedOpenAiImageItem::Decoded {
+            bytes: png,
+            mime_type: "image/png".to_string(),
+        });
+    }
+
     let upload_started = Instant::now();
     let mut uploaded = Vec::with_capacity(prepared_items.len());
     for prepared_item in prepared_items {
         match prepared_item {
             PreparedOpenAiImageItem::Decoded { bytes, mime_type } => {
+                if ai666_dimensions.is_some() {
+                    let image = seedream_delivery::upload(uploader, config, bytes)
+                        .await
+                        .map_err(|error| {
+                            StructuredProxyError::new(
+                                "AI666 图片上传 R2 失败",
+                                "ai666_upload_r2",
+                                "image_delivery_failed",
+                                error.to_string(),
+                            )
+                        })?;
+                    uploaded.push(image);
+                    continue;
+                }
                 let upload_result = uploader.upload_bytes(bytes, &mime_type).await?;
                 let final_url = build_openai_image_output_url(
                     config,
