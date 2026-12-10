@@ -164,6 +164,50 @@ fn compression_result_marks_png_as_unchanged_when_jpeg_is_not_smaller() {
     assert_eq!(optimized.mime_type(), "image/png");
 }
 
+#[test]
+fn compression_only_reencodes_opaque_png() {
+    use rust_sync_proxy::image_io::maybe_compress_png_bytes_with_threshold;
+
+    let translucent_alpha_16 = (u16::MAX - 1).to_ne_bytes();
+    for (color, translucent_alpha) in [
+        (ColorType::Rgba8, &[254][..]),
+        (ColorType::La8, &[254]),
+        (ColorType::Rgba16, &translucent_alpha_16),
+        (ColorType::La16, &translucent_alpha_16),
+    ] {
+        let mut opaque_pixel = vec![0; usize::from(color.bytes_per_pixel())];
+        let alpha_start = opaque_pixel.len() - translucent_alpha.len();
+        opaque_pixel[alpha_start..].fill(255);
+
+        for (alpha, expected_mime) in [
+            (&opaque_pixel[alpha_start..], "image/jpeg"),
+            (translucent_alpha, "image/png"),
+        ] {
+            let mut pixels = opaque_pixel.repeat(32 * 32);
+            let last_alpha_start = pixels.len() - alpha.len();
+            pixels[last_alpha_start..].copy_from_slice(alpha);
+            let mut png = Vec::new();
+            PngEncoder::new_with_quality(
+                &mut png,
+                CompressionType::Uncompressed,
+                FilterType::NoFilter,
+            )
+            .write_image(&pixels, 32, 32, color.into())
+            .unwrap();
+
+            let optimized =
+                maybe_compress_png_bytes_with_threshold(&png, "image/png", true, 1).unwrap();
+            assert_eq!(
+                optimized.mime_type, expected_mime,
+                "{color:?}, alpha {alpha:?}"
+            );
+            if expected_mime == "image/png" {
+                assert_eq!(optimized.bytes.as_ref(), png.as_slice());
+            }
+        }
+    }
+}
+
 async fn serve_small_png() -> (StatusCode, HeaderMap, Vec<u8>) {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("image/png"));

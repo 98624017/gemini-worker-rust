@@ -1,7 +1,7 @@
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 
-pub const MAX_INLINE_DATA_URLS: usize = 7;
+pub const MAX_INLINE_DATA_URLS: usize = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestImageRef {

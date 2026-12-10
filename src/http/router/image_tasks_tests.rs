@@ -506,7 +506,7 @@ async fn mai_allows_ten_references_but_eleven_and_other_channels_are_rejected_lo
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(harness.mock.requests.lock().await.is_empty());
 
-    let seven = (0..7)
+    let eleven_other = (0..11)
         .map(|index| format!("https://img.example/{index}.png"))
         .collect::<Vec<_>>();
     let harness = Harness::new(vec![]).await;
@@ -514,7 +514,7 @@ async fn mai_allows_ten_references_but_eleven_and_other_channels_are_rejected_lo
         .request(json!({
             "model": "seedream-5.5",
             "prompt": "other channel",
-            "image": seven,
+            "image": eleven_other,
         }))
         .header("x-goog-api-key", harness.other_host_token())
         .send()
@@ -781,4 +781,150 @@ async fn persistent_unknown_status_returns_502_after_limit() {
     assert_eq!(body["error"]["kind"], "invalid_task_response");
     assert_eq!(body["error"]["upstream_task_id"], "stuck-unknown-task");
     assert_eq!(harness.mock.requests.lock().await.len(), 19);
+}
+
+fn office_generation_body() -> Value {
+    json!({
+        "model": "seedream-5.5-office",
+        "prompt": "整套电商详情页长图草图",
+        "size": "750x8000",
+        "n": 1,
+        "watermark": false,
+        "response_format": "url",
+        "image": ["https://img.example/product.png"]
+    })
+}
+
+#[tokio::test]
+async fn mai_office_async_submit_polls_generations_with_idempotency_key_and_rewrites_model() {
+    let harness = Harness::new(vec![
+        MockReply::status(
+            StatusCode::ACCEPTED,
+            json!({"task_id": "office-task-1", "status": "queued"}),
+        ),
+        MockReply::json(json!({"task_id": "office-task-1", "status": "in_progress"})),
+        MockReply::json(json!({
+            "task_id": "office-task-1",
+            "status": "completed",
+            "created": 1796220000,
+            "data": [{"url": "https://img.example/office-long.png"}]
+        })),
+    ])
+    .await;
+
+    let request = harness
+        .request(office_generation_body())
+        .bearer_auth("selected-key");
+    let task = tokio::spawn(async move { request.send().await.unwrap() });
+
+    harness.wait_for_requests(1).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5) + TIMER_TICK).await;
+    harness.wait_for_requests(2).await;
+    tokio::time::advance(Duration::from_secs(5) + TIMER_TICK).await;
+    harness.wait_for_requests(3).await;
+
+    let response = task.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body["data"],
+        json!([{"url": proxy_url("https://img.example/office-long.png")}])
+    );
+    assert_eq!(body["created"], 1796220000);
+
+    let requests = harness.mock.requests.lock().await;
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].uri, "/v1/images/generations");
+    assert_eq!(requests[0].headers[AUTHORIZATION], "Bearer selected-key");
+    let idem_key = requests[0]
+        .headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .expect("office submit must send idempotency-key");
+    assert!(idem_key.starts_with("seedream55-office-"));
+    assert_eq!(
+        requests[0].body,
+        json!({
+            "model": "doubao-seedream-5.5",
+            "prompt": "整套电商详情页长图草图",
+            "n": 1,
+            "async": true,
+            "response_format": "url",
+            "watermark": false,
+            "size": "750x8000",
+            "image_urls": ["https://img.example/product.png"]
+        })
+    );
+    assert_eq!(requests[1].method, "GET");
+    assert_eq!(requests[1].uri, "/v1/images/generations/office-task-1");
+    assert!(requests[1].headers.get("idempotency-key").is_none());
+    assert_eq!(requests[2].method, "GET");
+    assert_eq!(requests[2].uri, "/v1/images/generations/office-task-1");
+}
+
+#[tokio::test]
+async fn mai_office_accepts_synchronous_completion_without_polling() {
+    let harness = Harness::new(vec![MockReply::json(json!({
+        "created": 1796220123,
+        "data": [{"url": "https://img.example/office-sync.png"}]
+    }))])
+    .await;
+
+    let response = harness
+        .request(office_generation_body())
+        .bearer_auth("selected-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body["data"],
+        json!([{"url": proxy_url("https://img.example/office-sync.png")}])
+    );
+    assert_eq!(body["created"], 1796220123);
+    assert_eq!(harness.mock.requests.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn mai_office_rejects_invalid_size_and_conflicts_locally_while_legacy_seedream_uses_videos() {
+    let harness = Harness::new(vec![
+        create_reply("legacy-55"),
+        completed_reply("https://img.example/legacy.png"),
+    ])
+    .await;
+
+    for invalid_body in [
+        json!({"model": "seedream-5.5-office", "prompt": "p", "size": "8193x1000"}),
+        json!({"model": "seedream-5.5-office", "prompt": "p", "size": "5000x5000"}),
+        json!({"model": "seedream-5.5-office", "prompt": "p", "size": "100x2000"}),
+        json!({"model": "seedream-5.5-office", "prompt": "p", "size": "2048x2048", "aspect_ratio": "16:9"}),
+        json!({"model": "seedream-5.5-office", "prompt": "p", "size": "3072x3072", "resolution": "2K"}),
+        json!({"model": "seedream-5.5-office", "prompt": "中".repeat(5001), "size": "2048x2048"}),
+    ] {
+        let response = harness
+            .request(invalid_body)
+            .bearer_auth("selected-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert!(harness.mock.requests.lock().await.is_empty());
+
+    // 确认旧 seedream-5.5 仍在同一 mai-token 渠道走 /v1/videos 且不带 idempotency-key
+    let legacy_response = harness
+        .request(generation_body())
+        .bearer_auth("selected-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy_response.status(), StatusCode::OK);
+    let requests = harness.mock.requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].uri, "/v1/videos");
+    assert_eq!(requests[0].body["model"], "seedream-5.5");
+    assert!(requests[0].headers.get("idempotency-key").is_none());
 }

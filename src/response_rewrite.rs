@@ -16,7 +16,7 @@ pub enum OutputMode {
 
 pub fn normalize_gemini_response(mut body: Value) -> Value {
     remove_thought_signatures(&mut body);
-    keep_largest_inline_image(body)
+    filter_thought_inline_images(body)
 }
 
 pub async fn normalize_special_markdown_image_response(
@@ -241,7 +241,7 @@ fn build_aiapidev_usage_metadata() -> Value {
     })
 }
 
-pub fn keep_largest_inline_image(mut body: Value) -> Value {
+pub fn filter_thought_inline_images(mut body: Value) -> Value {
     let Some(candidates) = body.get_mut("candidates").and_then(Value::as_array_mut) else {
         return body;
     };
@@ -256,46 +256,27 @@ pub fn keep_largest_inline_image(mut body: Value) -> Value {
             continue;
         };
 
-        let mut best_index = None;
-        let mut best_size = 0usize;
-
-        for (index, part) in parts.iter().enumerate() {
-            let Some(data) = inline_data_payload(part) else {
-                continue;
-            };
-            if is_url_like(data) {
-                continue;
-            }
-            if data.len() > best_size {
-                best_size = data.len();
-                best_index = Some(index);
-            }
-        }
-
-        if let Some(best_index) = best_index {
-            let original_parts = std::mem::take(parts);
-            let mut retained = Vec::with_capacity(original_parts.len());
-
-            for (index, part) in original_parts.into_iter().enumerate() {
-                if !is_base64_inline_image_part(&part) || index == best_index {
-                    retained.push(part);
-                }
-            }
-
-            *parts = retained;
-        }
+        parts.retain(|part| !is_thought_inline_image_part(part));
     }
 
     body
 }
 
-fn inline_data_payload(part: &Value) -> Option<&str> {
+fn is_thought_part(part: &Value) -> bool {
+    part.get("thought")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn has_inline_image_data(part: &Value) -> bool {
     part.get("inlineData")
+        .or_else(|| part.get("inline_data"))
         .and_then(Value::as_object)
         .and_then(|inline_data| inline_data.get("data"))
         .and_then(Value::as_str)
+        .is_some()
 }
 
-fn is_base64_inline_image_part(part: &Value) -> bool {
-    inline_data_payload(part).is_some_and(|data| !is_url_like(data))
+fn is_thought_inline_image_part(part: &Value) -> bool {
+    is_thought_part(part) && has_inline_image_data(part)
 }

@@ -156,6 +156,104 @@ async fn generate_content_forwards_expected_upstream_request_and_output_url_resu
 }
 
 #[tokio::test]
+async fn generate_content_filters_thought_draft_images_and_keeps_multiple_final_layers() {
+    let state = TestState::default();
+    let server = Router::new()
+        .route(
+            "/v1beta/models/demo:generateContent",
+            post(mock_generate_content_multi_layer_with_thought_draft),
+        )
+        .route("/uguu", post(mock_legacy_upload_numbered))
+        .with_state(state.clone());
+    let server_addr = spawn_server(server).await;
+
+    let mut config = rust_sync_proxy::test_config();
+    config.upstream_base_url = format!("http://{server_addr}");
+    config.upstream_api_key = "env-key".to_string();
+    config.external_image_proxy_prefix = "https://proxy.example.com/fetch?url=".to_string();
+    config.legacy_uguu_upload_url = format!("http://{server_addr}/uguu");
+
+    let app = rust_sync_proxy::build_router(config);
+
+    let base64_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1beta/models/demo:generateContent")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "output": "base64",
+                        "contents": [{"parts": [{"text": "decompose"}]}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(base64_response.status(), StatusCode::OK);
+    let base64_body = to_bytes(base64_response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let base64_json: Value = serde_json::from_slice(&base64_body).unwrap();
+    assert!(base64_json.get("thoughtSignature").is_none());
+    assert_eq!(
+        base64_json["candidates"][0]["content"]["parts"],
+        json!([
+            {"thought": true, "text": "planning layers"},
+            {"inlineData": {"mimeType": "image/jpeg", "data": "AQID"}},
+            {"inlineData": {"mimeType": "image/png", "data": "BAUG"}}
+        ])
+    );
+
+    let url_response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1beta/models/demo:generateContent")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "output": "url",
+                        "contents": [{"parts": [{"text": "decompose"}]}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(url_response.status(), StatusCode::OK);
+    let url_body = to_bytes(url_response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let url_json: Value = serde_json::from_slice(&url_body).unwrap();
+    assert_eq!(
+        url_json["candidates"][0]["content"]["parts"],
+        json!([
+            {"thought": true, "text": "planning layers"},
+            {
+                "inlineData": {
+                    "mimeType": "image/jpeg",
+                    "data": "https://proxy.example.com/fetch?url=https%3A%2F%2Fimg.example.com%2Flayer-1.png"
+                }
+            },
+            {
+                "inlineData": {
+                    "mimeType": "image/png",
+                    "data": "https://proxy.example.com/fetch?url=https%3A%2F%2Fimg.example.com%2Flayer-2.png"
+                }
+            }
+        ])
+    );
+    assert_eq!(*state.upload_count.lock().await, 2);
+}
+
+#[tokio::test]
 async fn invalid_request_json_returns_structured_proxy_error() {
     let app = rust_sync_proxy::build_router(rust_sync_proxy::test_config());
 
@@ -878,6 +976,93 @@ async fn dual_upstream_header_routes_4k_requests_to_second_standard_upstream() {
 }
 
 #[tokio::test]
+async fn generate_content_blocks_8k_only_for_selected_upstream_hosts() {
+    let state = TestState::default();
+    let upstream = Router::new()
+        .route(
+            "/v1beta/models/demo:generateContent",
+            post(mock_generate_content),
+        )
+        .with_state(state.clone());
+    let addr = spawn_server(upstream).await;
+    let env = std::collections::HashMap::from([
+        (
+            "UPSTREAM_BASE_URL".to_string(),
+            format!("http://localhost:{}", addr.port()),
+        ),
+        (
+            "GEMINI_8K_BLOCKED_UPSTREAM_HOSTS".to_string(),
+            " blocked.example, LOCALHOST ".to_string(),
+        ),
+    ]);
+    let config = rust_sync_proxy::config::Config::from_env_map(&env).unwrap();
+    let app = rust_sync_proxy::build_router(config);
+    let alternate_key = format!("http://{addr}|alternate-key");
+    let cases = [
+        (
+            json!({
+                "contents": [{"parts": [{
+                    "inlineData": {"mimeType": "image/png", "data": format!("http://{addr}/reference.png")}
+                }]}],
+                "generationConfig": {"imageConfig": {"imageSize": "8K"}}
+            }),
+            "default-key",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            json!({"generationConfig": {"imageConfig": {"image_size": " 8k "}}}),
+            "default-key",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            json!({"generationConfig": {"imageConfig": {"imageSize": "2K"}}}),
+            "default-key",
+            StatusCode::OK,
+        ),
+        (
+            json!({"generationConfig": {"imageConfig": {"imageSize": "8K"}}}),
+            alternate_key.as_str(),
+            StatusCode::OK,
+        ),
+    ];
+
+    for (body, key, expected_status) in cases {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1beta/models/demo:generateContent")
+                    .header(CONTENT_TYPE, "application/json")
+                    .header("x-goog-api-key", key)
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected_status, "{body}");
+        if expected_status == StatusCode::SERVICE_UNAVAILABLE {
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"]["code"], 503);
+            assert_eq!(body["error"]["kind"], "upstream_8k_blocked");
+            assert!(body["error"]["message"].as_str().unwrap().contains("8K"));
+            assert!(state.upstream_requests.lock().await.is_empty());
+        }
+    }
+
+    let requests = state.upstream_requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].api_key, "default-key");
+    assert_eq!(requests[1].api_key, "alternate-key");
+    let forwarded_body: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(
+        forwarded_body["generationConfig"]["imageConfig"]["imageSize"],
+        "8K"
+    );
+}
+
+#[tokio::test]
 async fn malformed_dual_upstream_header_returns_bad_request() {
     let app = rust_sync_proxy::build_router(rust_sync_proxy::test_config());
 
@@ -1355,6 +1540,35 @@ async fn mock_generate_content(
                     {"inlineData": {"mimeType": "image/png", "data": "AQID"}}
                 ]
             }
+        }]
+    }))
+}
+
+async fn mock_generate_content_multi_layer_with_thought_draft() -> Json<Value> {
+    Json(json!({
+        "thoughtSignature": "secret",
+        "candidates": [{
+            "finishReason": "STOP",
+            "content": {
+                "parts": [
+                    {"thought": true, "text": "planning layers"},
+                    {"thought": true, "inlineData": {"mimeType": "image/jpeg", "data": "AQIDBAUGBwgJCgsMDQ4PEA=="}},
+                    {"inlineData": {"mimeType": "image/jpeg", "data": "AQID"}},
+                    {"inlineData": {"mimeType": "image/png", "data": "BAUG"}}
+                ]
+            }
+        }]
+    }))
+}
+
+async fn mock_legacy_upload_numbered(State(state): State<TestState>) -> Json<Value> {
+    let mut count = state.upload_count.lock().await;
+    *count += 1;
+    let index = *count;
+    Json(json!({
+        "success": true,
+        "files": [{
+            "url": format!("https://img.example.com/layer-{index}.png")
         }]
     }))
 }

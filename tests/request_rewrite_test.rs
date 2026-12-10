@@ -17,8 +17,8 @@ fn collects_unique_inline_data_urls_and_enforces_limit() {
 }
 
 #[test]
-fn scan_inline_data_urls_allows_seven_url_refs() {
-    let parts: Vec<_> = (0..7)
+fn scan_inline_data_urls_allows_ten_url_refs() {
+    let parts: Vec<_> = (0..10)
         .map(|index| {
             json!({
                 "inlineData": {
@@ -34,13 +34,13 @@ fn scan_inline_data_urls_allows_seven_url_refs() {
     });
 
     let scan = rust_sync_proxy::request_rewrite::scan_inline_data_urls(&body).unwrap();
-    assert_eq!(scan.total_refs, 7);
-    assert_eq!(scan.unique_urls.len(), 7);
+    assert_eq!(scan.total_refs, 10);
+    assert_eq!(scan.unique_urls.len(), 10);
 }
 
 #[test]
-fn scan_inline_data_urls_rejects_eight_url_refs() {
-    let parts: Vec<_> = (0..8)
+fn scan_inline_data_urls_rejects_eleven_url_refs() {
+    let parts: Vec<_> = (0..11)
         .map(|index| {
             json!({
                 "inlineData": {

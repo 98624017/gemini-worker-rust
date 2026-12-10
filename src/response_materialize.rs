@@ -501,4 +501,69 @@ mod tests {
         assert_eq!(inline_data["mimeType"], "image/png");
         assert_eq!(inline_data["data"], png_base64);
     }
+
+    #[test]
+    fn optimize_inline_data_images_preserves_transparent_png_alongside_opaque_png() {
+        let opaque = image::RgbImage::from_fn(128, 128, |x, y| {
+            image::Rgb([
+                ((x * 31 + y * 17) % 255) as u8,
+                ((x * 13 + y * 29) % 255) as u8,
+                ((x * 7 + y * 47) % 255) as u8,
+            ])
+        });
+        let mut opaque_png = Vec::new();
+        image::DynamicImage::ImageRgb8(opaque)
+            .write_to(&mut Cursor::new(&mut opaque_png), image::ImageFormat::Png)
+            .unwrap();
+        let opaque_b64 = base64::engine::general_purpose::STANDARD.encode(&opaque_png);
+
+        let transparent = image::RgbaImage::from_fn(128, 128, |x, y| {
+            let alpha = if x < 32 { 0 } else { 255 };
+            image::Rgba([
+                ((x * 31 + y * 17) % 255) as u8,
+                ((x * 13 + y * 29) % 255) as u8,
+                ((x * 7 + y * 47) % 255) as u8,
+                alpha,
+            ])
+        });
+        let mut transparent_png = Vec::new();
+        image::DynamicImage::ImageRgba8(transparent)
+            .write_to(
+                &mut Cursor::new(&mut transparent_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let transparent_b64 = base64::engine::general_purpose::STANDARD.encode(&transparent_png);
+
+        let mut body = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {
+                            "inlineData": {
+                                "mimeType": "image/png",
+                                "data": opaque_b64
+                            }
+                        },
+                        {
+                            "inlineData": {
+                                "mimeType": "image/png",
+                                "data": transparent_b64
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+
+        optimize_inline_data_images_with_threshold(&mut body, true, 1).unwrap();
+
+        let parts = body["candidates"][0]["content"]["parts"]
+            .as_array()
+            .unwrap();
+        assert_eq!(parts[0]["inlineData"]["mimeType"], "image/jpeg");
+        assert_ne!(parts[0]["inlineData"]["data"], opaque_b64);
+        assert_eq!(parts[1]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(parts[1]["inlineData"]["data"], transparent_b64);
+    }
 }

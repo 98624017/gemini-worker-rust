@@ -8,7 +8,7 @@ use super::build_openai_image_output_url;
 use crate::config::Config;
 use crate::image_io::{DEFAULT_MAX_IMAGE_BYTES, fetch_image_as_inline_data, resize_to_png};
 use crate::openai_image::UploadedImage;
-use crate::upload::{R2PutStatusError, Uploader};
+use crate::upload::{BucketPutStatusError, Uploader};
 
 static ASSET_CLIENT: LazyLock<reqwest::Result<reqwest::Client>> = LazyLock::new(|| {
     reqwest::Client::builder()
@@ -33,9 +33,9 @@ pub(super) async fn upload(
     png: Bytes,
 ) -> Result<UploadedImage> {
     let uploaded = uploader
-        .upload_r2_bytes(png, "image/png")
+        .upload_bucket_bytes(png, "image/png")
         .await
-        .map_err(r2_diagnostic)?;
+        .map_err(|error| bucket_diagnostic(error, config.bucket_provider()))?;
     Ok(UploadedImage {
         url: build_openai_image_output_url(config, &uploaded.provider, &uploaded.url),
     })
@@ -76,14 +76,15 @@ fn without_request_url(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-fn r2_diagnostic(error: anyhow::Error) -> anyhow::Error {
+fn bucket_diagnostic(error: anyhow::Error, provider: &str) -> anyhow::Error {
     if error.is::<reqwest::Error>() {
         return without_request_url(error);
     }
-    if let Some(error) = error.downcast_ref::<R2PutStatusError>() {
-        anyhow!("R2 拒绝写入图片，HTTP {}", error.status)
+    let provider = provider.to_ascii_uppercase();
+    if let Some(error) = error.downcast_ref::<BucketPutStatusError>() {
+        anyhow!("{provider} 拒绝写入图片，HTTP {}", error.status)
     } else {
-        anyhow!("R2 图片上传失败")
+        anyhow!("{provider} 图片上传失败")
     }
 }
 

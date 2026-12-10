@@ -38,7 +38,7 @@ curl https://proxy.example/v1/images/generations \
 }
 ```
 
-参考图沿用现有别名合并顺序：`reference_images`、`images`、`image`；数组内顺序和重复项均保留。合并后最多六张，重复 URL 也占数量；六张是代理的输入上限，不代表 Magic 已实测支持六张。省略字段或传空数组仍是文生图。字段必须为 URL 字符串数组，不接受 `null`、标量、Data URI、原始 Base64 或私有 `base64Array` 字段；生成结果仅支持 `response_format: "url"`。超过六张或任一项非法会在下载、创建任务前返回 400。
+参考图沿用现有别名合并顺序：`reference_images`、`images`、`image`；数组内顺序和重复项均保留。合并后最多十张，重复 URL 也占数量；十张是代理的输入上限，不代表 Magic 已实测支持十张。省略字段或传空数组仍是文生图。字段必须为 URL 字符串数组，不接受 `null`、标量、Data URI、原始 Base64 或私有 `base64Array` 字段；生成结果仅支持 `response_format: "url"`。超过十张或任一项非法会在下载、创建任务前返回 400。
 
 下载沿用现有图片客户端、网络目标约束和超时，每张最多 20MiB，图片源不会收到 Magic API key。代理按实际可解码字节识别 JPEG、PNG、WebP；损坏或不支持的图片返回 400，下载失败返回 502，错误注明图片序号。准备、提交与轮询共享从请求开始计算的绝对截止时间，`UPSTREAM_TIMEOUT_MS` 默认 600000 毫秒（600 秒），超时返回 504。全部图片成功后才提交一次；任一步准备失败都不会创建 Magic 任务，不会丢图或降级文生图。
 

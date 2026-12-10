@@ -11,6 +11,7 @@ const MAX_TASK_RESPONSE_BYTES: usize = 64 * 1024;
 #[derive(Clone, Copy)]
 pub(super) enum Protocol {
     MaiToken,
+    MaiTokenOffice,
     DouDou,
 }
 
@@ -18,6 +19,7 @@ impl Protocol {
     fn stage(self, name: &str) -> String {
         let prefix = match self {
             Self::MaiToken => "mai_token",
+            Self::MaiTokenOffice => "mai_token_office",
             Self::DouDou => "doudou",
         };
         format!("{prefix}_{name}")
@@ -29,6 +31,7 @@ impl Protocol {
         url.set_fragment(None);
         url.set_path(match (self, task_id) {
             (Self::MaiToken, _) => "/v1/videos",
+            (Self::MaiTokenOffice, _) => "/v1/images/generations",
             (Self::DouDou, None) => "/v1/images/generations",
             (Self::DouDou, Some(_)) => "/v1/images",
         });
@@ -58,12 +61,14 @@ pub(super) async fn handle(
 ) -> (Response, AdminLogEntry) {
     entry.upstream_mode = match protocol {
         Protocol::MaiToken => "mai-token",
+        Protocol::MaiTokenOffice => "mai-token-office",
         Protocol::DouDou => "doudou",
     }
     .into();
     entry.upstream_stage = protocol.stage("validate_request");
     let payload = match protocol {
         Protocol::MaiToken => crate::mai_token::build_request_body(&body),
+        Protocol::MaiTokenOffice => crate::mai_token::build_office_request_body(&body),
         Protocol::DouDou => crate::doudou::build_request_body(&body),
     };
     let payload = match payload {
@@ -81,13 +86,13 @@ pub(super) async fn handle(
         }
     };
     let target_dimensions = match protocol {
-        Protocol::MaiToken => None,
+        Protocol::MaiToken | Protocol::MaiTokenOffice => None,
         Protocol::DouDou => payload["aspect_ratio"]
             .as_str()
             .and_then(crate::openai_image::seedream_2k_dimensions),
     };
     if target_dimensions.is_some()
-        && let Err(error) = state.config.validate_r2_upload()
+        && let Err(error) = state.config.validate_bucket_upload()
     {
         entry.upstream_stage = protocol.stage("validate_delivery");
         entry.error_detail = error.to_string();
@@ -188,18 +193,22 @@ async fn execute(
     let content_length = encoded.len().to_string();
     // 不可重放的 body 阻止 HTTP 客户端自动重新提交计费任务。
     let body = reqwest::Body::wrap_stream(ReaderStream::new(std::io::Cursor::new(encoded)));
-    let request = state
+    let mut request = state
         .upstream_client
         .post(submit_url)
         .bearer_auth(&resolved.api_key)
         .header(CONTENT_TYPE, "application/json")
         .header("content-length", content_length)
         .body(body);
+    if matches!(protocol, Protocol::MaiTokenOffice) {
+        request = request.header("idempotency-key", generate_idempotency_key());
+    }
     let submitted = exchange(state, resolved, request, entry, cache_key)
         .await
         .map_err(|failure| failure.response)?;
     let task_id = match protocol {
         Protocol::MaiToken => crate::mai_token::task_id(&submitted),
+        Protocol::MaiTokenOffice => crate::mai_token::office_task_id(&submitted),
         Protocol::DouDou => crate::doudou::task_id(&submitted),
     };
     if let Ok(task_id) = &task_id {
@@ -288,6 +297,7 @@ async fn task_result(
 ) -> std::result::Result<Option<(Vec<String>, i64)>, Box<Response>> {
     let task_state = match protocol {
         Protocol::MaiToken => crate::mai_token::parse_task_state(body),
+        Protocol::MaiTokenOffice => crate::mai_token::parse_office_task_state(body),
         Protocol::DouDou => crate::doudou::parse_task_state(body),
     };
     match task_state.map_err(|error| {
@@ -327,7 +337,9 @@ async fn task_result(
                 .unwrap_or_default()
                 .as_secs() as i64;
             let created = match protocol {
-                Protocol::MaiToken => crate::openai_image::extract_created_timestamp(body, now),
+                Protocol::MaiToken | Protocol::MaiTokenOffice => {
+                    crate::openai_image::extract_created_timestamp(body, now)
+                }
                 Protocol::DouDou => body
                     .get("created_at")
                     .and_then(Value::as_i64)
@@ -500,6 +512,11 @@ fn error_response(
         Json(error_body(entry, status, source, kind, message)),
     )
         .into_response()
+}
+
+fn generate_idempotency_key() -> String {
+    let bytes: [u8; 16] = rand::random();
+    format!("seedream55-office-{}", hex::encode(bytes))
 }
 
 fn redact(value: &str, resolved: &ResolvedUpstream, config: &Config) -> String {

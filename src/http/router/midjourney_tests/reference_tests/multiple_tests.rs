@@ -172,7 +172,7 @@ async fn both_modes_submit_two_reference_data_uris_in_input_order() {
 }
 
 #[tokio::test]
-async fn seven_merged_references_are_rejected_before_downloading_in_both_modes() {
+async fn eleven_merged_references_are_rejected_before_downloading_in_both_modes() {
     let source = ReferenceSource::new(
         image_bytes(1, 1, ImageFormat::Jpeg, Rgba([30, 60, 90, 255])),
         "image/jpeg",
@@ -183,8 +183,8 @@ async fn seven_merged_references_are_rejected_before_downloading_in_both_modes()
         let response = harness
             .request(json!({
                 "model": model, "prompt": "中文狐狸",
-                "reference_images": vec![source.url(); 3],
-                "images": vec![source.url(); 3], "image": [source.url()]
+                "reference_images": vec![source.url(); 4],
+                "images": vec![source.url(); 4], "image": vec![source.url(); 3]
             }))
             .send()
             .await
@@ -192,14 +192,14 @@ async fn seven_merged_references_are_rejected_before_downloading_in_both_modes()
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let error: Value = response.json().await.unwrap();
         assert_eq!(error["error"]["stage"], "magic_validate_request");
-        assert!(error["error"]["message"].as_str().unwrap().contains("6"));
+        assert!(error["error"]["message"].as_str().unwrap().contains("10"));
         assert!(harness.mock.requests.lock().await.is_empty());
     }
     assert!(source.requests.lock().await.is_empty());
 }
 
 #[tokio::test]
-async fn six_merged_references_keep_alias_order_duplicates_and_per_image_formats() {
+async fn ten_merged_references_keep_alias_order_duplicates_and_per_image_formats() {
     let webp = image_bytes(32, 64, ImageFormat::WebP, Rgba([20, 40, 60, 77]));
     let first = ReferenceSource::new(webp.clone(), "image/png").await;
     let second = ReferenceSource::new(
@@ -212,8 +212,9 @@ async fn six_merged_references_keep_alias_order_duplicates_and_per_image_formats
         let response = harness
             .request(json!({
                 "model": model, "prompt": "中文狐狸 --v 8.1",
-                "image": [second.url(), first.url()], "images": [first.url(), second.url()],
-                "reference_images": [second.url(), first.url()]
+                "image": [second.url(), first.url(), second.url()],
+                "images": [first.url(), second.url(), first.url()],
+                "reference_images": [second.url(), first.url(), second.url(), first.url()]
             }))
             .send()
             .await
@@ -221,7 +222,7 @@ async fn six_merged_references_keep_alias_order_duplicates_and_per_image_formats
         assert_eq!(response.status(), StatusCode::OK);
         let requests = harness.mock.requests.lock().await;
         let items = requests[0].body["base64Array"].as_array().unwrap();
-        assert_eq!(items.len(), 6);
+        assert_eq!(items.len(), 10);
         let png = decode_item(&items[0]);
         assert_eq!(png.0, "image/jpeg");
         assert_jpeg_444(&png.1);
@@ -235,9 +236,12 @@ async fn six_merged_references_keep_alias_order_duplicates_and_per_image_formats
                 .iter()
                 .all(|&channel| channel >= 250)
         );
-        assert_eq!(items[0], items[3]);
-        assert_eq!(items[0], items[4]);
-        for index in [1, 2, 5] {
+        // Merged order: reference_images [second, first, second, first] (0..4),
+        // images [first, second, first] (4..7), image [second, first, second] (7..10)
+        for index in [2, 5, 7, 9] {
+            assert_eq!(items[0], items[index]);
+        }
+        for index in [1, 3, 4, 6, 8] {
             assert_eq!(
                 decode_item(&items[index]),
                 ("image/webp".into(), webp.clone())
@@ -257,14 +261,18 @@ async fn six_merged_references_keep_alias_order_duplicates_and_per_image_formats
         let logged: Value =
             serde_json::from_str(logs["items"][0]["requestUpstream"].as_str().unwrap()).unwrap();
         let summaries = logged["base64Array"].as_array().unwrap();
-        assert_eq!(summaries.len(), 6);
+        assert_eq!(summaries.len(), 10);
         for (index, mime) in [
             "image/jpeg",
             "image/webp",
-            "image/webp",
-            "image/jpeg",
             "image/jpeg",
             "image/webp",
+            "image/webp",
+            "image/jpeg",
+            "image/webp",
+            "image/jpeg",
+            "image/webp",
+            "image/jpeg",
         ]
         .iter()
         .enumerate()

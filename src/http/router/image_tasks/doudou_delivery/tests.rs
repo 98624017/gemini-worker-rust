@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use super::*;
 
 #[tokio::test]
-async fn resized_png_is_uploaded_to_r2_in_legacy_host_mode() {
+async fn resized_png_is_uploaded_to_configured_bucket_in_legacy_host_mode() {
     let mut png = Cursor::new(Vec::new());
     DynamicImage::new_rgb8(4, 4)
         .write_to(&mut png, ImageFormat::Png)
@@ -25,7 +25,7 @@ async fn resized_png_is_uploaded_to_r2_in_legacy_host_mode() {
             get(move || async move { ([(CONTENT_TYPE, "image/png")], png) }),
         )
         .route(
-            "/doudou-results/{*key}",
+            "/{*key}",
             put(move |uri: Uri, headers: HeaderMap, body: Bytes| {
                 let record_upload = record_upload.clone();
                 async move {
@@ -36,20 +36,39 @@ async fn resized_png_is_uploaded_to_r2_in_legacy_host_mode() {
         );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    let mut config = crate::test_config();
-    assert_eq!(config.image_host_mode, "legacy");
-    config.r2_endpoint = format!("http://{addr}");
-    config.r2_bucket = "doudou-results".to_string();
-    config.r2_access_key_id = "test-key".to_string();
-    config.r2_secret_access_key = "test-secret".to_string();
-    config.r2_public_base_url = "https://images.example.test".to_string();
-    config.legacy_uguu_upload_url = format!("http://{addr}/legacy");
-    config.legacy_kefan_upload_url = config.legacy_uguu_upload_url.clone();
+    let mut r2_config = crate::test_config();
+    r2_config.r2_endpoint = format!("http://{addr}");
+    r2_config.r2_bucket = "doudou-results".to_string();
+    r2_config.r2_access_key_id = "test-key".to_string();
+    r2_config.r2_secret_access_key = "test-secret".to_string();
+    r2_config.r2_public_base_url = "https://images.example.test".to_string();
+    let oss_config = Config::from_env_map(
+        &[
+            ("OBJECT_STORAGE_PROVIDER", "oss".to_string()),
+            (
+                "OSS_ENDPOINT",
+                format!("http://oss-cn-hangzhou.example.test:{}", addr.port()),
+            ),
+            ("OSS_BUCKET", "doudou-results".to_string()),
+            ("OSS_REGION", "cn-hangzhou".to_string()),
+            ("OSS_ACCESS_KEY_ID", "test-key".to_string()),
+            ("OSS_ACCESS_KEY_SECRET", "test-secret".to_string()),
+            (
+                "OSS_PUBLIC_BASE_URL",
+                "https://images.example.test".to_string(),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .collect(),
+    )
+    .unwrap();
 
     let client = reqwest::Client::builder()
         .no_proxy()
         .resolve("asset.example.test", addr)
-        .timeout(config.upload_timeout)
+        .resolve("doudou-results.oss-cn-hangzhou.example.test", addr)
+        .timeout(r2_config.upload_timeout)
         .build()
         .unwrap();
     let source = Url::parse(&format!(
@@ -57,8 +76,7 @@ async fn resized_png_is_uploaded_to_r2_in_legacy_host_mode() {
         addr.port()
     ))
     .unwrap();
-    let uploader = Uploader::new(client.clone(), config.clone());
-    let downloaded = seedream_delivery::download_with_client(&client, &config, source)
+    let downloaded = seedream_delivery::download_with_client(&client, &r2_config, source)
         .await
         .unwrap();
     let resized = seedream_delivery::resize(
@@ -67,19 +85,34 @@ async fn resized_png_is_uploaded_to_r2_in_legacy_host_mode() {
     )
     .await
     .unwrap();
-    let result = seedream_delivery::upload(&uploader, &config, resized).await;
+    for (mut config, path_prefix, auth_prefix) in [
+        (
+            r2_config,
+            "/doudou-results/",
+            "AWS4-HMAC-SHA256 Credential=test-key/",
+        ),
+        (oss_config, "/", "OSS4-HMAC-SHA256 Credential=test-key/"),
+    ] {
+        assert_eq!(config.image_host_mode, "legacy");
+        config.validate_bucket_upload().unwrap();
+        config.legacy_uguu_upload_url = format!("http://{addr}/legacy");
+        config.legacy_kefan_upload_url = config.legacy_uguu_upload_url.clone();
+        let uploader = Uploader::new(client.clone(), config.clone());
+        let result = seedream_delivery::upload(&uploader, &config, resized.clone())
+            .await
+            .unwrap();
+
+        let (uri, headers, body) = uploads.try_recv().unwrap();
+        assert_eq!(headers[CONTENT_TYPE], "image/png");
+        let authorization = headers[AUTHORIZATION].to_str().unwrap();
+        assert!(authorization.starts_with(auth_prefix));
+        assert!(authorization.contains(", Signature="));
+        let image = image::load_from_memory_with_format(&body, ImageFormat::Png).unwrap();
+        assert_eq!((image.width(), image.height()), (2496, 1664));
+
+        let key = uri.path().strip_prefix(path_prefix).unwrap();
+        assert!(key.starts_with("images/") && key.ends_with(".png"));
+        assert_eq!(result.url, format!("https://images.example.test/{key}"));
+    }
     server.abort();
-    let result = result.unwrap();
-
-    let (uri, headers, body) = uploads.try_recv().unwrap();
-    assert_eq!(headers[CONTENT_TYPE], "image/png");
-    let authorization = headers[AUTHORIZATION].to_str().unwrap();
-    assert!(authorization.starts_with("AWS4-HMAC-SHA256 Credential=test-key/"));
-    assert!(authorization.contains(", Signature="));
-    let image = image::load_from_memory_with_format(&body, ImageFormat::Png).unwrap();
-    assert_eq!((image.width(), image.height()), (2496, 1664));
-
-    let key = uri.path().strip_prefix("/doudou-results/").unwrap();
-    assert!(key.ends_with(".png"));
-    assert_eq!(result.url, format!("https://images.example.test/{key}"));
 }

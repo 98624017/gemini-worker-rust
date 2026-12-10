@@ -1,6 +1,6 @@
 # MAI Seedream 5.5 调用说明
 
-调用方继续向代理的 `POST /v1/images/generations` 发送 OpenAI 风格图片请求。代理通过 MAI 的 `/v1/videos` 兼容接口提交图片任务，在同一 HTTP 请求内轮询并返回图片 URL。
+调用方统一向代理的 `POST /v1/images/generations` 发送 OpenAI 风格图片请求。旧模型走 MAI 的 `/v1/videos` 兼容接口，`seedream-5.5-office` 走 MAI 的图片接口。代理在同一 HTTP 请求内等待结果并返回图片 URL。
 
 MAI 标准图片入口不支持 `seed`，本适配固定采用其文档中的兼容入口。两个入口均可生成 Seedream 图片，`/v1/videos` 的路径名称不改变结果类型。本适配无需新增配置或选择协议。
 
@@ -9,7 +9,7 @@ MAI 标准图片入口不支持 `seed`，本适配固定采用其文档中的兼
 只有同时满足以下条件才启用本适配：
 
 - 解析后的上游 host 精确为 `api.mai-token.com`。
-- 请求的 `model` 精确匹配 `seedream-5.5`、`doubao-seedream-5-0` 或 `seedream-5-pro`。
+- 请求的 `model` 精确匹配 `seedream-5.5`、`doubao-seedream-5-0`、`seedream-5-pro` 或 `seedream-5.5-office`。
 
 `mai-token.com`、其他子域及 `api.mai-token.com.evil.example` 均不匹配。其他模型和 Gemini `generateContent` 请求沿用原有转发。上游配置可以包含 `/v1` 或尾斜杠，代理基于解析后的 origin 构造提交和查询路径。
 
@@ -17,7 +17,7 @@ MAI 标准图片入口不支持 `seed`，本适配固定采用其文档中的兼
 
 AI Work 当前向 `async.xinbao-ai.com` 提交任务并查询 `/v1/tasks/batch-get`。接入时将本服务配置为该异步服务的后端渠道，继续由异步服务先返回任务 ID。下方 curl 用于直接验证本层的统一图片响应；部署后还需检查异步服务到本层的请求超时，覆盖上游任务等待时间。
 
-## 请求
+## 兼容接口请求
 
 ```bash
 curl --fail-with-body --silent --show-error \
@@ -69,9 +69,26 @@ curl --fail-with-body --silent --show-error \
 
 `quality` 和 `image_urls` 由代理构造，客户端无需改用这些上游字段。
 
+## Office 接口请求
+
+在同一入口发送例如 `{"model":"seedream-5.5-office","prompt":"陶瓷狐狸，柔和自然光","size":"2K","response_format":"url"}`。
+
+| 字段 | 合同 |
+| --- | --- |
+| `prompt` | 必填，去除首尾空白后为 1 至 5000 字符。 |
+| `size` | 可填 `1K`、`1.5K`、`2K`、`3K`、`auto`、比例或像素尺寸如 `2048x2048`。无尺寸、比例和分辨率时默认 `2K`。 |
+| `resolution`、`output_resolution` | 分辨率别名，接受与 `size` 相同的档位，两者的具体档位需一致。 |
+| `aspect_ratio`、`ratio` | 接受 `1:1`、`4:3`、`3:4`、`16:9`、`9:16`、`3:2`、`2:3`、`21:9`、`auto`。自定义像素尺寸不能同时指定固定比例。 |
+| `image_urls`、`reference_images`、`images`、`image` | 按此顺序合并数组，合计最多 10 张。接受 HTTP(S) URL 或 `data:image/…;base64,…`。 |
+| `n`、`response_format` | 可省略，仅支持整数 `1` 和 `url`。 |
+| `watermark`、`output_format`、`background` | 水印为布尔值，默认 `false`。输出格式接受 `png`、`jpeg` 或 `jpg`，背景接受 `auto` 或 `opaque`。 |
+| `optimize_prompt_options` | 可选 JSON 对象，原样传给上游。 |
+
+代理将模型改写为 `doubao-seedream-5.5`，向 MAI 的 `POST /v1/images/generations` 发送 `async: true` 和 `Idempotency-Key`。上游同步出图时直接返回。异步任务用 `GET /v1/images/generations/{taskId}` 查询，恢复已有任务时也用这个上游路径和原密钥。结果从上游 `data[].url` 或 `urls` 读取。Office 的错误阶段使用 `mai_token_office_` 前缀，Admin 日志的 `upstreamMode` 为 `mai-token-office`。
+
 ## 提交、查询与超时
 
-每次下游请求最多创建一个上游任务：
+兼容接口的提交和查询流程如下。两种协议共享下文的超时和查询重试规则。
 
 1. 校验并转换请求，向 MAI 发送 `POST /v1/videos`。
 2. 上游返回已完成结果时，直接构造成功响应。任务未完成时，读取 `id` 或 `task_id`，发送 `GET /v1/videos/{taskId}` 查询。
@@ -105,7 +122,7 @@ API key 仅用于上游 API 的提交和查询。代理把结果图片 URL 返�
 }
 ```
 
-`created` 使用 Unix 秒。代理读取上游已完成结果中的 `metadata.url`，映射为本接口的 `data[].url`。缺少结果、结果为空或包含非法图片 URL 时返回协议错误，不返回空的成功响应。
+`created` 使用 Unix 秒。兼容接口从 `metadata.url` 读取结果，Office 从图片接口的结果字段读取。两种协议均映射为本接口的 `data[].url`。缺少结果、结果为空或包含非法图片 URL 时返回协议错误。
 
 结果默认使用上游直链，不下载或重新上传图片。配置 `OPENAI_IMAGE_UPSTREAM_URL_PROXY_PREFIX` 后，URL 按既有规则包装代理前缀。
 
@@ -136,6 +153,6 @@ API key 仅用于上游 API 的提交和查询。代理把结果图片 URL 返�
 
 上游直接返回的非 `2xx` HTTP 错误保留原有状态和响应主体，沿用本服务的脱敏及明确违规错误缓存规则。已知任务 ID 通过 `x-upstream-task-id` 响应头返回，调用方不应依赖上游错误主体包含 `error.upstream_task_id`。查询重试耗尽后同样返回最后一次错误，不创建新任务。
 
-需要恢复已知任务时，使用同一上游密钥向 `https://api.mai-token.com/v1/videos/{taskId}` 查询；本层的统一图片入口无需新增客户端轮询流程。
+需要恢复兼容接口的已知任务时，使用同一上游密钥向 `https://api.mai-token.com/v1/videos/{taskId}` 查询。
 
 `error.stage` 区分 `mai_token_validate_request`、`mai_token_submit` 和 `mai_token_poll`。Admin 日志记录 `upstreamMode=mai-token`、`upstreamTaskId`、`upstreamStage`、上游状态及耗时，API key 不写入这些诊断内容。

@@ -3,7 +3,7 @@ use std::env;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use url::Url;
+use url::{Host, Url};
 
 const DEFAULT_UPSTREAM_BASE_URL: &str = "https://magic666.top";
 const DEFAULT_PORT: u16 = 8787;
@@ -31,6 +31,7 @@ const DEFAULT_BLOB_SPILL_DIR: &str = "/tmp/rust-sync-proxy-blobs";
 const DEFAULT_LEGACY_UGUU_UPLOAD_URL: &str = "https://uguu.se/upload";
 const DEFAULT_LEGACY_KEFAN_UPLOAD_URL: &str = "https://ai.kefan.cn/api/upload/local";
 const DEFAULT_IMAGE_COMPRESSION_JPEG_QUALITY: u8 = 97;
+pub(crate) const DEFAULT_OBJECT_PREFIX: &str = "images";
 pub(crate) const SUBAPI_IMAGE_HOST: &str = "sub1.yfeng.wang";
 const DEFAULT_OPENAI_IMAGE_EDITS_UPSTREAM_DOMAINS: [&str; 3] =
     ["happyapi.org", "www.happyapi.org", SUBAPI_IMAGE_HOST];
@@ -43,10 +44,146 @@ pub struct BlobBudgetDefaults {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageHostMode {
+    Legacy,
+    // 兼容旧枚举名，桶供应商由 OBJECT_STORAGE_PROVIDER 选择。
+    R2,
+    R2ThenLegacy,
+}
+
+pub fn parse_image_host_mode(raw: &str) -> Result<ImageHostMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "legacy" => Ok(ImageHostMode::Legacy),
+        "bucket" | "r2" => Ok(ImageHostMode::R2),
+        "bucket_then_legacy" | "r2_then_legacy" => Ok(ImageHostMode::R2ThenLegacy),
+        other => Err(anyhow!(
+            "IMAGE_HOST_MODE must be one of legacy, bucket, bucket_then_legacy, r2, r2_then_legacy, got {other}"
+        )),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ObjectStorageConfig {
+    R2,
+    Oss(OssBucketConfig),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct OssBucketConfig {
+    pub(crate) endpoint: Url,
+    pub(crate) bucket: String,
+    pub(crate) region: String,
+    pub(crate) access_key_id: String,
+    pub(crate) access_key_secret: String,
+    pub(crate) public_base_url: String,
+    pub(crate) object_prefix: String,
+}
+
+impl std::fmt::Debug for OssBucketConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OssBucketConfig")
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ObjectStorageConfig {
+    fn from_env_map(env: &HashMap<String, String>) -> Result<Self> {
+        match env
+            .get("OBJECT_STORAGE_PROVIDER")
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("" | "r2") => Ok(Self::R2),
+            Some("oss") => Ok(Self::Oss(OssBucketConfig::from_env_map(env)?)),
+            _ => Err(anyhow!("OBJECT_STORAGE_PROVIDER must be r2 or oss")),
+        }
+    }
+}
+
+impl OssBucketConfig {
+    fn from_env_map(env: &HashMap<String, String>) -> Result<Self> {
+        let required = |name| {
+            env.get(name)
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| anyhow!("{name} is required for OSS uploads"))
+        };
+        let bucket = required("OSS_BUCKET")?;
+        let region = required("OSS_REGION")?;
+        let alphanumeric = |value: u8| value.is_ascii_lowercase() || value.is_ascii_digit();
+        if !(3..=63).contains(&bucket.len())
+            || !bucket
+                .bytes()
+                .all(|value| alphanumeric(value) || value == b'-')
+            || !alphanumeric(bucket.as_bytes()[0])
+            || !alphanumeric(bucket.as_bytes()[bucket.len() - 1])
+        {
+            return Err(anyhow!("OSS_BUCKET must be a valid OSS bucket name"));
+        }
+        if !region
+            .bytes()
+            .all(|value| alphanumeric(value) || value == b'-')
+        {
+            return Err(anyhow!(
+                "OSS_REGION must be a region ID such as cn-hangzhou"
+            ));
+        }
+
+        let mut endpoint = Url::parse(required("OSS_ENDPOINT")?)
+            .map_err(|error| anyhow!("parse OSS_ENDPOINT: {error}"))?;
+        let domain = endpoint.domain().filter(|_| {
+            matches!(endpoint.scheme(), "http" | "https")
+                && endpoint.path() == "/"
+                && endpoint.username().is_empty()
+                && endpoint.password().is_none()
+                && endpoint.query().is_none()
+                && endpoint.fragment().is_none()
+        }).ok_or_else(|| anyhow!("OSS_ENDPOINT must be an HTTP(S) regional endpoint such as https://oss-cn-hangzhou.aliyuncs.com"))?;
+        endpoint
+            .set_host(Some(&format!("{bucket}.{domain}")))
+            .map_err(|error| anyhow!("invalid OSS_ENDPOINT host: {error}"))?;
+
+        let public_base_url = required("OSS_PUBLIC_BASE_URL")?;
+        if public_base_url.contains(['?', '#']) {
+            return Err(anyhow!(
+                "OSS_PUBLIC_BASE_URL must not contain a query or fragment"
+            ));
+        }
+        let object_prefix = env
+            .get("OSS_OBJECT_PREFIX")
+            .map(|value| value.trim_matches(|ch: char| ch == '/' || ch.is_whitespace()))
+            .filter(|value| !value.is_empty())
+            .unwrap_or(DEFAULT_OBJECT_PREFIX);
+        if object_prefix.starts_with('\\')
+            || object_prefix
+                .split('/')
+                .any(|part| matches!(part, "." | ".."))
+        {
+            return Err(anyhow!(
+                "OSS_OBJECT_PREFIX must be a valid object path prefix"
+            ));
+        }
+
+        Ok(Self {
+            endpoint,
+            bucket: bucket.to_owned(),
+            region: region.to_owned(),
+            access_key_id: required("OSS_ACCESS_KEY_ID")?.to_owned(),
+            access_key_secret: required("OSS_ACCESS_KEY_SECRET")?.to_owned(),
+            public_base_url: parse_http_base_url(public_base_url, "OSS_PUBLIC_BASE_URL")?,
+            object_prefix: object_prefix.to_owned(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub port: u16,
     pub upstream_base_url: String,
     pub upstream_api_key: String,
+    gemini_8k_blocked_upstream_hosts: Vec<String>,
     pub upstream_timeout: Duration,
     pub upstream_connect_timeout: Duration,
     pub upstream_insecure_skip_verify: bool,
@@ -89,6 +226,7 @@ pub struct Config {
     pub upload_insecure_skip_verify: bool,
     pub legacy_uguu_upload_url: String,
     pub legacy_kefan_upload_url: String,
+    pub(crate) object_storage: ObjectStorageConfig,
     pub r2_endpoint: String,
     pub r2_bucket: String,
     pub r2_access_key_id: String,
@@ -156,7 +294,10 @@ impl Config {
             .unwrap_or_default();
         let proxy_standard_output_urls =
             parse_bool(env_map.get("PROXY_STANDARD_OUTPUT_URLS"), true);
-        let proxy_r2_output_urls = match env_map.get("PROXY_R2_OUTPUT_URLS") {
+        let proxy_r2_output_urls = match env_map
+            .get("PROXY_BUCKET_OUTPUT_URLS")
+            .or_else(|| env_map.get("PROXY_R2_OUTPUT_URLS"))
+        {
             Some(value) => parse_bool(Some(value), false),
             None => {
                 let external_prefix = external_image_proxy_prefix.trim();
@@ -169,6 +310,19 @@ impl Config {
             port,
             upstream_base_url,
             upstream_api_key: env_map.get("UPSTREAM_API_KEY").cloned().unwrap_or_default(),
+            gemini_8k_blocked_upstream_hosts: env_map
+                .get("GEMINI_8K_BLOCKED_UPSTREAM_HOSTS")
+                .map(|value| parse_csv(value))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|host| {
+                    Host::parse(&host)
+                        .map(|host| host.to_string())
+                        .map_err(|err| {
+                            anyhow!("invalid host in GEMINI_8K_BLOCKED_UPSTREAM_HOSTS: {err}")
+                        })
+                })
+                .collect::<Result<_>>()?,
             upstream_timeout: Duration::from_millis(upstream_timeout_ms_raw),
             upstream_connect_timeout: Duration::from_millis(parse_positive_u64_with_default(
                 env_map.get("UPSTREAM_CONNECT_TIMEOUT_MS"),
@@ -322,6 +476,7 @@ impl Config {
             ),
             legacy_uguu_upload_url: DEFAULT_LEGACY_UGUU_UPLOAD_URL.to_string(),
             legacy_kefan_upload_url: DEFAULT_LEGACY_KEFAN_UPLOAD_URL.to_string(),
+            object_storage: ObjectStorageConfig::from_env_map(env_map)?,
             r2_endpoint: env_map
                 .get("R2_ENDPOINT")
                 .map(|v| v.trim().to_string())
@@ -346,14 +501,28 @@ impl Config {
                 .get("R2_OBJECT_PREFIX")
                 .map(|v| v.trim().trim_matches('/').to_string())
                 .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| "images".to_string()),
+                .unwrap_or_else(|| DEFAULT_OBJECT_PREFIX.to_string()),
         };
 
         validate(&config)?;
         Ok(config)
     }
 
-    pub(crate) fn validate_r2_upload(&self) -> Result<()> {
+    pub(crate) fn bucket_provider(&self) -> &'static str {
+        match self.object_storage {
+            ObjectStorageConfig::R2 => "r2",
+            ObjectStorageConfig::Oss(_) => "oss",
+        }
+    }
+
+    pub(crate) fn validate_bucket_upload(&self) -> Result<()> {
+        match self.object_storage {
+            ObjectStorageConfig::R2 => self.validate_r2_upload(),
+            ObjectStorageConfig::Oss(_) => Ok(()),
+        }
+    }
+
+    fn validate_r2_upload(&self) -> Result<()> {
         for (name, value) in [
             ("R2_ENDPOINT", self.r2_endpoint.as_str()),
             ("R2_BUCKET", self.r2_bucket.as_str()),
@@ -388,11 +557,25 @@ impl Config {
     }
 
     pub fn should_proxy_uploaded_output_url(&self, provider: &str) -> bool {
-        if provider.eq_ignore_ascii_case("r2") {
+        if provider.eq_ignore_ascii_case("r2") || provider.eq_ignore_ascii_case("oss") {
             self.proxy_r2_output_urls
         } else {
             self.proxy_standard_output_urls
         }
+    }
+
+    pub(crate) fn blocks_gemini_8k_for_upstream(&self, base_url: &str) -> bool {
+        if self.gemini_8k_blocked_upstream_hosts.is_empty() {
+            return false;
+        }
+        let Ok(url) = Url::parse(base_url) else {
+            return false;
+        };
+        url.host_str().is_some_and(|host| {
+            self.gemini_8k_blocked_upstream_hosts
+                .iter()
+                .any(|blocked| blocked == host)
+        })
     }
 
     pub fn should_force_openai_image_b64_json_for_upstream(&self, base_url: &str) -> bool {
@@ -447,12 +630,9 @@ pub fn blob_budget_defaults_for_memory(memory_bytes: u64) -> BlobBudgetDefaults 
 }
 
 fn validate(config: &Config) -> Result<()> {
-    match config.image_host_mode.as_str() {
-        "" | "legacy" => Ok(()),
-        "r2" | "r2_then_legacy" => config.validate_r2_upload(),
-        other => Err(anyhow!(
-            "IMAGE_HOST_MODE must be one of legacy, r2, r2_then_legacy, got {other}"
-        )),
+    match parse_image_host_mode(&config.image_host_mode)? {
+        ImageHostMode::Legacy => Ok(()),
+        ImageHostMode::R2 | ImageHostMode::R2ThenLegacy => config.validate_bucket_upload(),
     }
 }
 

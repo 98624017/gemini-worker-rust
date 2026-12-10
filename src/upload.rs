@@ -1,4 +1,3 @@
-use std::fmt::{Display, Formatter};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -11,9 +10,9 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use rand::Rng;
-use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, USER_AGENT};
+use reqwest::Body;
+use reqwest::header::USER_AGENT;
 use reqwest::multipart::{Form, Part};
-use reqwest::{Body, StatusCode};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -24,7 +23,14 @@ use tokio_util::io::ReaderStream;
 use url::Url;
 
 use crate::blob_runtime::{BlobHandle, BlobRuntime, BlobStorage};
-use crate::config::Config;
+use crate::config::{Config, DEFAULT_OBJECT_PREFIX};
+
+mod bucket;
+mod oss;
+
+pub use crate::config::{ImageHostMode, parse_image_host_mode};
+use bucket::BucketPut;
+pub(crate) use bucket::BucketPutStatusError;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -52,36 +58,10 @@ impl std::ops::Deref for Base64Source {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ImageHostMode {
-    Legacy,
-    R2,
-    R2ThenLegacy,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UploadResult {
     pub url: String,
     pub provider: String,
 }
-
-#[derive(Debug)]
-pub(crate) struct R2PutStatusError {
-    pub(crate) status: StatusCode,
-    body: String,
-}
-
-impl Display for R2PutStatusError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "r2 put object failed: status {}: {}",
-            self.status,
-            self.body.trim()
-        )
-    }
-}
-
-impl std::error::Error for R2PutStatusError {}
 
 #[derive(Clone)]
 pub struct Uploader {
@@ -102,12 +82,13 @@ impl Uploader {
     pub(crate) async fn upload_bytes(&self, data: Bytes, mime_type: &str) -> Result<UploadResult> {
         match parse_image_host_mode(&self.config.image_host_mode)? {
             ImageHostMode::Legacy => self.upload_legacy_bytes(data, mime_type).await,
-            ImageHostMode::R2 => self.upload_r2_bytes(data, mime_type).await,
-            ImageHostMode::R2ThenLegacy => match self.upload_r2_bytes(data.clone(), mime_type).await
-            {
-                Ok(result) => Ok(result),
-                Err(_) => self.upload_legacy_bytes(data, mime_type).await,
-            },
+            ImageHostMode::R2 => self.upload_bucket_bytes(data, mime_type).await,
+            ImageHostMode::R2ThenLegacy => {
+                match self.upload_bucket_bytes(data.clone(), mime_type).await {
+                    Ok(result) => Ok(result),
+                    Err(_) => self.upload_legacy_bytes(data, mime_type).await,
+                }
+            }
         }
     }
 
@@ -119,9 +100,9 @@ impl Uploader {
     ) -> Result<UploadResult> {
         match parse_image_host_mode(&self.config.image_host_mode)? {
             ImageHostMode::Legacy => self.upload_legacy_blob(runtime, blob, mime_type).await,
-            ImageHostMode::R2 => self.upload_r2_blob(runtime, blob, mime_type).await,
+            ImageHostMode::R2 => self.upload_bucket_blob(runtime, blob, mime_type).await,
             ImageHostMode::R2ThenLegacy => {
-                match self.upload_r2_blob(runtime, blob, mime_type).await {
+                match self.upload_bucket_blob(runtime, blob, mime_type).await {
                     Ok(result) => Ok(result),
                     Err(_) => self.upload_legacy_blob(runtime, blob, mime_type).await,
                 }
@@ -154,9 +135,12 @@ impl Uploader {
     ) -> Result<UploadResult> {
         match parse_image_host_mode(&self.config.image_host_mode)? {
             ImageHostMode::Legacy => self.upload_legacy_base64(data_base64, mime_type).await,
-            ImageHostMode::R2 => self.upload_r2_base64(data_base64, mime_type).await,
+            ImageHostMode::R2 => self.upload_bucket_base64(data_base64, mime_type).await,
             ImageHostMode::R2ThenLegacy => {
-                match self.upload_r2_base64(data_base64.clone(), mime_type).await {
+                match self
+                    .upload_bucket_base64(data_base64.clone(), mime_type)
+                    .await
+                {
                     Ok(result) => Ok(result),
                     Err(_) => self.upload_legacy_base64(data_base64, mime_type).await,
                 }
@@ -281,62 +265,25 @@ impl Uploader {
         Ok(parsed.data)
     }
 
-    pub(crate) async fn upload_r2_bytes(
+    pub(crate) async fn upload_bucket_bytes(
         &self,
         data: Bytes,
         mime_type: &str,
     ) -> Result<UploadResult> {
-        let endpoint = Url::parse(&self.config.r2_endpoint)?;
-        let now = OffsetDateTime::now_utc();
-        let key = build_r2_object_key(
-            &self.config.r2_object_prefix,
-            mime_type,
-            now,
-            random_hex(4),
-        );
-        let (object_url, canonical_uri) =
-            build_r2_object_url(&endpoint, &self.config.r2_bucket, &key)?;
-        let payload_hash = if can_use_unsigned_r2_payload(&endpoint, &self.config) {
+        let put = BucketPut::new(&self.config, mime_type)?;
+        let payload_hash = if put.uses_unsigned_payload() {
             UNSIGNED_PAYLOAD_HASH.to_string()
         } else {
             sha256_hex(&data)
         };
-        let signed = sign_r2_put_headers(
-            &endpoint,
-            &canonical_uri,
+        put.send(
+            &self.client,
             mime_type,
             payload_hash,
-            &self.config.r2_access_key_id,
-            &self.config.r2_secret_access_key,
-            now,
-        )?;
-        let content_length = data.len() as u64;
-
-        let response = self
-            .client
-            .put(object_url)
-            .header(CONTENT_TYPE, mime_type)
-            .header(CONTENT_LENGTH, content_length.to_string())
-            .header("X-Amz-Content-Sha256", signed.payload_hash)
-            .header("X-Amz-Date", signed.amz_date)
-            .header(AUTHORIZATION, signed.authorization)
-            .body(Body::from(data))
-            .send()
-            .await?;
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(R2PutStatusError { status, body }.into());
-        }
-
-        Ok(UploadResult {
-            url: format!(
-                "{}/{}",
-                self.config.r2_public_base_url.trim_end_matches('/'),
-                key
-            ),
-            provider: "r2".to_string(),
-        })
+            data.len() as u64,
+            Body::from(data),
+        )
+        .await
     }
 
     async fn upload_legacy_blob(
@@ -555,87 +502,37 @@ impl Uploader {
         Ok(request.send().await?)
     }
 
-    async fn upload_r2_blob(
+    async fn upload_bucket_blob(
         &self,
         runtime: &BlobRuntime,
         blob: &BlobHandle,
         mime_type: &str,
     ) -> Result<UploadResult> {
-        let endpoint = Url::parse(&self.config.r2_endpoint)?;
-        let now = OffsetDateTime::now_utc();
-        let key = build_r2_object_key(
-            &self.config.r2_object_prefix,
-            mime_type,
-            now,
-            random_hex(4),
-        );
-        let (object_url, canonical_uri) =
-            build_r2_object_url(&endpoint, &self.config.r2_bucket, &key)?;
-        let payload_hash = if can_use_unsigned_r2_payload(&endpoint, &self.config) {
+        let put = BucketPut::new(&self.config, mime_type)?;
+        let payload_hash = if put.uses_unsigned_payload() {
             UNSIGNED_PAYLOAD_HASH.to_string()
         } else {
             sha256_hex_blob(blob, runtime).await?
         };
-        let signed = sign_r2_put_headers(
-            &endpoint,
-            &canonical_uri,
+        let reader = runtime.open_reader(blob).await?;
+        put.send(
+            &self.client,
             mime_type,
             payload_hash,
-            &self.config.r2_access_key_id,
-            &self.config.r2_secret_access_key,
-            now,
-        )?;
-
-        let reader = runtime.open_reader(blob).await?;
-        let response = put_object_stream(
-            &self.client,
-            object_url,
-            signed.authorization,
-            signed.amz_date,
-            signed.payload_hash,
-            mime_type,
             blob.meta().size_bytes,
-            reader,
+            Body::wrap_stream(ReaderStream::new(reader)),
         )
-        .await?;
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "r2 put object failed: status {}: {}",
-                status,
-                body.trim()
-            ));
-        }
-
-        Ok(UploadResult {
-            url: format!(
-                "{}/{}",
-                self.config.r2_public_base_url.trim_end_matches('/'),
-                key
-            ),
-            provider: "r2".to_string(),
-        })
+        .await
     }
 
-    async fn upload_r2_base64(
+    async fn upload_bucket_base64(
         &self,
         data_base64: Base64Source,
         mime_type: &str,
     ) -> Result<UploadResult> {
-        let endpoint = Url::parse(&self.config.r2_endpoint)?;
-        let now = OffsetDateTime::now_utc();
-        let key = build_r2_object_key(
-            &self.config.r2_object_prefix,
-            mime_type,
-            now,
-            random_hex(4),
-        );
-        let (object_url, canonical_uri) =
-            build_r2_object_url(&endpoint, &self.config.r2_bucket, &key)?;
-
+        let put = BucketPut::new(&self.config, mime_type)?;
         let (reader, content_length, stream_state) = prepare_base64_stream(data_base64)?;
-        let payload_hash = if can_use_unsigned_r2_payload(&endpoint, &self.config) {
+        let payload_hash = if put.uses_unsigned_payload() {
             UNSIGNED_PAYLOAD_HASH.to_string()
         } else {
             sha256_hex_base64_with_first_chunk(
@@ -644,80 +541,42 @@ impl Uploader {
                 &reader.pending,
             )?
         };
-        let signed = sign_r2_put_headers(
-            &endpoint,
-            &canonical_uri,
-            mime_type,
-            payload_hash,
-            &self.config.r2_access_key_id,
-            &self.config.r2_secret_access_key,
-            now,
-        )?;
-
-        let response = put_object_stream(
-            &self.client,
-            object_url,
-            signed.authorization,
-            signed.amz_date,
-            signed.payload_hash,
-            mime_type,
-            content_length,
-            reader,
-        )
-        .await?;
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "r2 put object failed: status {}: {}",
-                status,
-                body.trim()
-            ));
-        }
+        let result = put
+            .send(
+                &self.client,
+                mime_type,
+                payload_hash,
+                content_length,
+                Body::wrap_stream(ReaderStream::new(reader)),
+            )
+            .await?;
         stream_state.verify_complete(content_length)?;
-
-        Ok(UploadResult {
-            url: format!(
-                "{}/{}",
-                self.config.r2_public_base_url.trim_end_matches('/'),
-                key
-            ),
-            provider: "r2".to_string(),
-        })
+        Ok(result)
     }
 }
 
-pub async fn upload_image_with_mode<R2, Legacy>(
+pub async fn upload_image_with_mode<Bucket, Legacy>(
     mode: ImageHostMode,
     data: &[u8],
     mime_type: &str,
-    r2_uploader: &R2,
+    bucket_uploader: &Bucket,
     legacy_uploader: &Legacy,
 ) -> Result<UploadResult>
 where
-    R2: Fn(Vec<u8>, String) -> BoxUploadFuture + Sync,
+    Bucket: Fn(Vec<u8>, String) -> BoxUploadFuture + Sync,
     Legacy: Fn(Vec<u8>, String) -> BoxUploadFuture + Sync,
 {
     match mode {
         ImageHostMode::Legacy => legacy_uploader(data.to_vec(), mime_type.to_string()).await,
-        ImageHostMode::R2 => r2_uploader(data.to_vec(), mime_type.to_string()).await,
+        ImageHostMode::R2 => bucket_uploader(data.to_vec(), mime_type.to_string()).await,
         ImageHostMode::R2ThenLegacy => {
             let owned_data = data.to_vec();
             let owned_mime = mime_type.to_string();
-            match r2_uploader(owned_data.clone(), owned_mime.clone()).await {
+            match bucket_uploader(owned_data.clone(), owned_mime.clone()).await {
                 Ok(result) => Ok(result),
                 Err(_) => legacy_uploader(owned_data, owned_mime).await,
             }
         }
-    }
-}
-
-pub fn parse_image_host_mode(raw: &str) -> Result<ImageHostMode> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "legacy" => Ok(ImageHostMode::Legacy),
-        "r2" => Ok(ImageHostMode::R2),
-        "r2_then_legacy" => Ok(ImageHostMode::R2ThenLegacy),
-        other => Err(anyhow!("unsupported IMAGE_HOST_MODE {}", other)),
     }
 }
 
@@ -726,14 +585,20 @@ pub fn wrap_external_proxy_url(external_proxy_prefix: &str, target_url: &str) ->
     format!("{}{}", external_proxy_prefix.trim(), encoded)
 }
 
-pub fn build_r2_object_key(
+pub use build_bucket_object_key as build_r2_object_key;
+
+pub fn build_bucket_object_key(
     prefix: &str,
     mime_type: &str,
     now: OffsetDateTime,
     random_hex: String,
 ) -> String {
     let prefix = prefix.trim().trim_matches('/');
-    let prefix = if prefix.is_empty() { "images" } else { prefix };
+    let prefix = if prefix.is_empty() {
+        DEFAULT_OBJECT_PREFIX
+    } else {
+        prefix
+    };
     format!(
         "{}/{:04}/{:02}/{:02}/{}-{}.{}",
         prefix,
@@ -753,23 +618,6 @@ fn extension_from_mime(mime_type: &str) -> &'static str {
         "image/gif" => ".gif",
         _ => ".png",
     }
-}
-
-fn build_r2_object_url(endpoint: &Url, bucket: &str, key: &str) -> Result<(String, String)> {
-    let bucket = bucket.trim();
-    let key = key.trim().trim_start_matches('/');
-    let plain_path = format!("/{bucket}/{key}");
-    let canonical_uri = format!(
-        "/{}/{}",
-        url::form_urlencoded::byte_serialize(bucket.as_bytes()).collect::<String>(),
-        key.split('/')
-            .map(|part| url::form_urlencoded::byte_serialize(part.as_bytes()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("/")
-    );
-    let mut object_url = endpoint.clone();
-    object_url.set_path(&(endpoint.path().trim_end_matches('/').to_string() + &plain_path));
-    Ok((object_url.to_string(), canonical_uri))
 }
 
 struct SignedR2PutHeaders {
@@ -802,9 +650,8 @@ fn sign_r2_put_headers(
         endpoint.host_str().unwrap_or_default()
     );
     let signed_headers = "content-type;host;x-amz-content-sha256;x-amz-date";
-    let canonical_request = format!(
-        "PUT\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
-    );
+    let canonical_request =
+        format!("PUT\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
     let credential_scope = format!("{date_stamp}/auto/s3/aws4_request");
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
@@ -951,8 +798,7 @@ struct Base64StreamState {
 
 impl Base64StreamState {
     fn record_emitted(&self, count: usize) {
-        self.bytes_emitted
-            .fetch_add(count as u64, Ordering::AcqRel);
+        self.bytes_emitted.fetch_add(count as u64, Ordering::AcqRel);
     }
 
     fn mark_failed(&self) {
@@ -1104,33 +950,6 @@ async fn sha256_hex_blob(blob: &BlobHandle, runtime: &BlobRuntime) -> Result<Str
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn put_object_stream<R>(
-    client: &reqwest::Client,
-    object_url: String,
-    authorization: String,
-    amz_date: String,
-    payload_hash: String,
-    mime_type: &str,
-    content_length: u64,
-    reader: R,
-) -> Result<reqwest::Response>
-where
-    R: tokio::io::AsyncRead + Unpin + Send + 'static,
-{
-    let body = Body::wrap_stream(ReaderStream::new(reader));
-    Ok(client
-        .put(object_url)
-        .header(CONTENT_TYPE, mime_type)
-        .header(CONTENT_LENGTH, content_length.to_string())
-        .header("X-Amz-Content-Sha256", payload_hash)
-        .header("X-Amz-Date", amz_date)
-        .header(AUTHORIZATION, authorization)
-        .body(body)
-        .send()
-        .await?)
-}
-
 fn hmac_sha256(key: &[u8], data: &str) -> Result<Vec<u8>> {
     let mut mac = HmacSha256::new_from_slice(key)?;
     mac.update(data.as_bytes());
@@ -1173,7 +992,7 @@ mod tests {
     use tokio::sync::{Mutex, oneshot};
     use tokio::time::{Duration, timeout};
 
-    use super::{Uploader, put_object_stream};
+    use super::{BucketPut, Uploader, sha256_hex};
 
     #[test]
     fn base64_validation_handles_chunk_boundaries_and_rejects_invalid_tails() {
@@ -1419,24 +1238,28 @@ mod tests {
         };
         let server_addr = spawn_r2_server(state.clone()).await;
 
-        let response = timeout(
+        let mut config = crate::test_config();
+        config.r2_endpoint = format!("http://{server_addr}");
+        config.r2_bucket = "bucket".into();
+        let mime_type = "image/png";
+        let client = reqwest::Client::new();
+        let result = timeout(
             Duration::from_millis(500),
-            put_object_stream(
-                &reqwest::Client::new(),
-                format!("http://{server_addr}/bucket/demo.png"),
-                "AWS4-HMAC-SHA256 Credential=test".to_string(),
-                "20260409T000000Z".to_string(),
-                "deadbeef".to_string(),
-                "image/png",
+            BucketPut::new(&config, mime_type).unwrap().send(
+                &client,
+                mime_type,
+                sha256_hex(b"abcdef"),
                 6,
-                GateReader::new(started_rx),
+                reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(GateReader::new(
+                    started_rx,
+                ))),
             ),
         )
         .await
         .expect("streaming request should start before reader fully drains")
         .unwrap();
 
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(result.provider, "r2");
         assert_eq!(state.body.lock().await.as_slice(), b"abcdef");
     }
 

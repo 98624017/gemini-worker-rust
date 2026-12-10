@@ -22,7 +22,7 @@ pub(super) async fn materialize(
         let png = seedream_delivery::resize(image, dimensions).await?;
         entry.response_process_ms = processing_started.elapsed().as_millis() as i64;
 
-        entry.upstream_stage = "doudou_upload_r2".into();
+        entry.upstream_stage = format!("doudou_upload_{}", state.config.bucket_provider());
         let upload_started = Instant::now();
         let uploaded = seedream_delivery::upload(&state.uploader, &state.config, png).await;
         entry.upload_ms = upload_started.elapsed().as_millis() as i64;

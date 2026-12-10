@@ -10,26 +10,38 @@ use axum::routing::get;
 use tokio::net::TcpListener;
 
 #[test]
-fn keeps_only_largest_inline_image_per_candidate() {
+fn filters_thought_inline_images_and_preserves_multiple_final_images() {
     let input = json!({
+        "thoughtSignature": "top-secret",
         "candidates": [{
             "content": {"parts": [
-                {"inlineData": {"mimeType": "image/png", "data": "aaaa"}},
-                {"inlineData": {"mimeType": "image/png", "data": "aaaaaaaa"}}
+                {"thought": true, "text": "planning layers"},
+                {"thought": true, "inlineData": {"mimeType": "image/jpeg", "data": "very-large-thought-draft-image"}},
+                {"thought": true, "inline_data": {"mime_type": "image/png", "data": "snake-case-thought-draft"}},
+                {"thought": true, "inlineData": {"mimeType": "image/png", "data": "https://img.example/thought-draft.png"}},
+                {"inlineData": {"mimeType": "image/jpeg", "data": "layer-0-bg"}},
+                {"thought": false, "inlineData": {"mimeType": "image/png", "data": "layer-1-fg-alpha"}}
             ]}
         }]
     });
 
-    let output = rust_sync_proxy::response_rewrite::keep_largest_inline_image(input);
+    let output = rust_sync_proxy::response_rewrite::normalize_gemini_response(input);
+    assert!(output.get("thoughtSignature").is_none());
     let parts = output["candidates"][0]["content"]["parts"]
         .as_array()
         .unwrap();
-    assert_eq!(parts.len(), 1);
-    assert_eq!(parts[0]["inlineData"]["data"], "aaaaaaaa");
+    assert_eq!(
+        parts,
+        &vec![
+            json!({"thought": true, "text": "planning layers"}),
+            json!({"inlineData": {"mimeType": "image/jpeg", "data": "layer-0-bg"}}),
+            json!({"thought": false, "inlineData": {"mimeType": "image/png", "data": "layer-1-fg-alpha"}}),
+        ]
+    );
 }
 
 #[test]
-fn keep_largest_inline_image_preserves_text_and_url_inline_data() {
+fn filter_thought_inline_images_preserves_text_and_all_non_thought_inline_images() {
     let input = json!({
         "candidates": [{
             "content": {"parts": [
@@ -42,7 +54,7 @@ fn keep_largest_inline_image_preserves_text_and_url_inline_data() {
         }]
     });
 
-    let output = rust_sync_proxy::response_rewrite::keep_largest_inline_image(input);
+    let output = rust_sync_proxy::response_rewrite::filter_thought_inline_images(input);
     let parts = output["candidates"][0]["content"]["parts"]
         .as_array()
         .unwrap();
@@ -51,11 +63,30 @@ fn keep_largest_inline_image_preserves_text_and_url_inline_data() {
         parts,
         &vec![
             json!({"text": "before"}),
+            json!({"inlineData": {"mimeType": "image/png", "data": "small"}}),
             json!({"inlineData": {"mimeType": "image/png", "data": "https://img.example/kept.png"}}),
             json!({"inlineData": {"mimeType": "image/png", "data": "largest-base64"}}),
             json!({"text": "after"})
         ]
     );
+}
+
+#[test]
+fn filter_thought_inline_images_drops_thought_only_images() {
+    let input = json!({
+        "candidates": [{
+            "content": {"parts": [
+                {"thought": true, "inlineData": {"mimeType": "image/jpeg", "data": "draft-only"}},
+                {"text": "could not finish"}
+            ]}
+        }]
+    });
+
+    let output = rust_sync_proxy::response_rewrite::filter_thought_inline_images(input);
+    let parts = output["candidates"][0]["content"]["parts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(parts, &vec![json!({"text": "could not finish"})]);
 }
 
 #[derive(Clone)]

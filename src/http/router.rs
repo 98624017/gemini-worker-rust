@@ -29,13 +29,13 @@ use crate::request_materialize::{
 use crate::request_rewrite::rewrite_aiapidev_request_body;
 use crate::response_materialize::{finalize_output_urls, optimize_inline_data_images};
 use crate::response_rewrite::{
-    OutputMode, extract_aiapidev_image_urls, keep_largest_inline_image,
-    normalize_aiapidev_task_response, normalize_special_markdown_image_response,
-    remove_thought_signatures,
+    OutputMode, extract_aiapidev_image_urls, normalize_aiapidev_task_response,
+    normalize_gemini_response, normalize_special_markdown_image_response,
 };
 use crate::upload::{Uploader, wrap_external_proxy_url};
 use crate::upstream::{
-    ResolvedUpstream, resolve_upstream_for_request_from_header_map, rewrite_aiapidev_model_path,
+    ResolvedUpstream, request_targets_8k, resolve_upstream_for_request_from_header_map,
+    rewrite_aiapidev_model_path,
 };
 use crate::upstream_block_cache::{
     COPYRIGHT_VIOLATION_REASON, CachedBlockResponse, UpstreamBlockCache, UpstreamBlockCacheKey,
@@ -61,11 +61,8 @@ const AIAPIDEV_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const AIAPIDEV_OPENAI_IMAGE_POLL_INTERVAL: Duration = Duration::from_secs(10);
 const AIAPIDEV_MAX_POLL_TIME: Duration = Duration::from_secs(450);
 const AIAPIDEV_MAX_CONSECUTIVE_POLL_FAILURES: usize = 5;
-const MAX_OPENAI_REFERENCE_IMAGES: usize = 6;
-const MAX_TIANYUE_OPENAI_REFERENCE_IMAGES: usize = 10;
-const MAX_AI666_SEEDREAM_REFERENCE_IMAGES: usize = 10;
+const MAX_OPENAI_REFERENCE_IMAGES: usize = 10;
 const AI666_SEEDREAM_ASSET_HOST: &str = "us-asset.ai666.live";
-const MAX_API888_SEEDREAM_REFERENCE_IMAGES: usize = 10;
 const OPENAI_IMAGE_REFERENCE_FIELDS: [&str; 3] = ["image", "images", "reference_images"];
 const MSG_INVALID_REQUEST_JSON: &str = "请求内容不是有效的 JSON，请检查后再试";
 const MSG_REQUEST_BODY_TOO_LARGE: &str = "请求内容太大，请缩小后再试";
@@ -1062,6 +1059,29 @@ async fn model_action(
             return finalize_admin_response(&state, response, admin_entry).await;
         }
     };
+    if request_targets_8k(&parsed_body)
+        && state
+            .config
+            .blocks_gemini_8k_for_upstream(&resolved.base_url)
+    {
+        let status = StatusCode::SERVICE_UNAVAILABLE;
+        let response = proxy_error_response(
+            status,
+            "当前上游渠道暂不支持 8K 图片，请重试其他渠道",
+            "select_upstream",
+            "upstream_8k_blocked",
+        );
+        let mut admin_entry = request_log.base_entry();
+        admin_entry.created_at = created_at;
+        admin_entry.method = request_method;
+        admin_entry.path = request_path;
+        admin_entry.query = request_query;
+        admin_entry.remote_addr = remote_addr;
+        admin_entry.status_code = status.as_u16();
+        admin_entry.request_parse_ms = request_parse_started.elapsed().as_millis() as i64;
+        admin_entry.duration_ms = started_at.elapsed().as_millis() as i64;
+        return finalize_admin_response(&state, response, admin_entry).await;
+    }
     let block_cache_key = state
         .upstream_block_cache
         .as_ref()
@@ -1726,6 +1746,10 @@ async fn forward_openai_image_request(
     let provider = resolve_provider(&resolved.base_url);
 
     let image_task_protocol = if provider.kind() == ProviderKind::MaiToken
+        && crate::mai_token::is_seedream_55_office_request(&request_body)
+    {
+        Some(image_tasks::Protocol::MaiTokenOffice)
+    } else if provider.kind() == ProviderKind::MaiToken
         && crate::mai_token::is_seedream_55_request(&request_body)
     {
         Some(image_tasks::Protocol::MaiToken)
@@ -1753,15 +1777,7 @@ async fn forward_openai_image_request(
         crate::openai_image::is_api888_seedream_55_request(&resolved.base_url, &request_body);
     let is_ai666_seedream =
         crate::openai_image::is_ai666_seedream_55_request(&resolved.base_url, &request_body);
-    let max_reference_images = if crate::provider::is_tianyue_base_url(&resolved.base_url) {
-        MAX_TIANYUE_OPENAI_REFERENCE_IMAGES
-    } else if is_ai666_seedream {
-        MAX_AI666_SEEDREAM_REFERENCE_IMAGES
-    } else if is_api888_seedream {
-        MAX_API888_SEEDREAM_REFERENCE_IMAGES
-    } else {
-        MAX_OPENAI_REFERENCE_IMAGES
-    };
+    let max_reference_images = MAX_OPENAI_REFERENCE_IMAGES;
     if openai_image_reference_image_count(&request_body) > max_reference_images {
         let error_message = format!("参考图片最多支持 {max_reference_images} 张，请减少后再试");
         admin_entry.status_code = StatusCode::BAD_REQUEST.as_u16();
@@ -1785,7 +1801,7 @@ async fn forward_openai_image_request(
         None
     };
     if ai666_dimensions.is_some()
-        && let Err(error) = state.config.validate_r2_upload()
+        && let Err(error) = state.config.validate_bucket_upload()
     {
         let message = "AI666 2K 图片交付需要配置 R2";
         admin_entry.status_code = StatusCode::SERVICE_UNAVAILABLE.as_u16();
@@ -2320,7 +2336,7 @@ async fn handle_non_stream_response(
     };
 
     drop(body_bytes);
-    let mut final_json = normalize_special_markdown_image_response(
+    let final_json = normalize_special_markdown_image_response(
         json_body,
         output_mode,
         image_client,
@@ -2328,8 +2344,7 @@ async fn handle_non_stream_response(
         config,
     )
     .await?;
-    remove_thought_signatures(&mut final_json);
-    final_json = keep_largest_inline_image(final_json);
+    let mut final_json = normalize_gemini_response(final_json);
     optimize_inline_data_images(&mut final_json, config)?;
     let mut upload_ms = 0_i64;
     if output_mode == OutputMode::Url {
@@ -2526,9 +2541,13 @@ async fn handle_openai_image_response(
                     let image = seedream_delivery::upload(uploader, config, bytes)
                         .await
                         .map_err(|error| {
+                            let (message, stage) = match config.bucket_provider() {
+                                "oss" => ("AI666 图片上传 OSS 失败", "ai666_upload_oss"),
+                                _ => ("AI666 图片上传 R2 失败", "ai666_upload_r2"),
+                            };
                             StructuredProxyError::new(
-                                "AI666 图片上传 R2 失败",
-                                "ai666_upload_r2",
+                                message,
+                                stage,
                                 "image_delivery_failed",
                                 error.to_string(),
                             )
@@ -2996,7 +3015,7 @@ async fn handle_aiapidev_response(
         config,
     )
     .await;
-    let mut final_json = match final_json {
+    let final_json = match final_json {
         Ok(body) => body,
         Err(_err) => {
             return (
@@ -3006,8 +3025,7 @@ async fn handle_aiapidev_response(
                 .into_response();
         }
     };
-    remove_thought_signatures(&mut final_json);
-    final_json = keep_largest_inline_image(final_json);
+    let mut final_json = normalize_gemini_response(final_json);
     if let Err(_err) = optimize_inline_data_images(&mut final_json, config) {
         return (
             StatusCode::BAD_GATEWAY,
@@ -5496,7 +5514,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forward_openai_image_request_rejects_more_than_six_reference_images() {
+    async fn forward_openai_image_request_rejects_more_than_ten_reference_images() {
         let resolved = ResolvedUpstream {
             base_url: "http://happyapi.org".to_string(),
             api_key: "happy-key".to_string(),
@@ -5511,15 +5529,9 @@ mod tests {
             json!({
                 "model": "gpt-image-2",
                 "prompt": "鞋子商业拍摄",
-                "image": [
-                    "http://img.example.com/1.png",
-                    "http://img.example.com/2.png",
-                    "http://img.example.com/3.png",
-                    "http://img.example.com/4.png",
-                    "http://img.example.com/5.png",
-                    "http://img.example.com/6.png",
-                    "http://img.example.com/7.png"
-                ],
+                "image": (1..=11)
+                    .map(|index| format!("http://img.example.com/{index}.png"))
+                    .collect::<Vec<_>>(),
                 "response_format": "url"
             }),
             None,
@@ -5534,7 +5546,7 @@ mod tests {
         let json_body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(
             json_body["error"]["message"],
-            "参考图片最多支持 6 张，请减少后再试"
+            "参考图片最多支持 10 张，请减少后再试"
         );
         assert_eq!(json_body["error"]["source"], "proxy");
         assert_eq!(json_body["error"]["kind"], "too_many_reference_images");

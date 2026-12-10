@@ -66,7 +66,7 @@ Issue tracker：GitHub，98624017/gemini-worker-rust。Triage label：ready-for-
 | image | 可选的 HTTP(S) 图片 URL 字符串数组；省略或空数组为文生图；null、标量、数组中的非字符串或无效 URL 返回 400 |
 | images、reference_images | 保留现有参考图别名与合并顺序，合并后统一进入本适配 |
 
-- 沿用现有 OpenAI 图片入口最多六张参考图的本层限制，按别名合并后的数量检查。该限制不代表 magic 已实测支持六张。
+- OpenAI 图片入口最多接受十张参考图，按别名合并后的数量检查。Magic 上游的十张边界尚未实测。
 - image 中不接受 Data URI 或原始 Base64；本层负责从 URL 下载并编码。上游私有 base64Array 不作为新下游字段开放。
 - 本期生成参数由 prompt 内的 MJ 参数控制，不增加 n、size、quality、stream 等字段到 MJ 的映射。MJ 请求携带这些未支持的生成控制字段时返回明确 400，不静默宣称已生效。
 - 本适配的 response_format=url 不受通用“对部分上游强制 b64_json”的配置改写影响。必须在这一改写前识别并校验 MJ 请求。
@@ -178,7 +178,7 @@ Issue tracker：GitHub，98624017/gemini-worker-rust。Triage label：ready-for-
 | FAST 文生图 | 中文描述和 --v 8.1 保留；路径、mode 与单一 --fast 正确；没有 base64Array；未完成前不返回成功 |
 | RELAX 文生图 | 慢速路径、RELAX 与单一 --relax 正确；输入含 --fast 或 --turbo 时由 model 规范化为慢速 |
 | 单张参考图 | 图片确由本层下载，magic 收到可解码 Data URI，prompt 无需额外加入参考图 URL |
-| 多张参考图 | 顺序和重复项保留；任意一张失败时不创建任务；最多六张按现有入口限制校验 |
+| 多张参考图 | 顺序和重复项保留；任意一张失败时不创建任务；最多十张，超过十张在创建任务前返回 `400` |
 | 尺寸边界 | 2047、2048、2049 边界及横／竖图、极端比例；不放大小图，最长边不越界，不拉伸 |
 | 格式合同 | JPEG / WebP 合规尺寸时字节不变；超限时保持格式；PNG 转 JPEG；JPEG 输出采样为 4:4:4，透明 PNG 白底；输出 MIME 与字节一致 |
 | 缓存与大载荷 | 命中、未命中和禁用缓存的图片合同一致；通用 PNG→WebP 优化不绕过 MJ 规则；大载荷和失败路径释放请求级临时资源 |

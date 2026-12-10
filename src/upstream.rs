@@ -259,12 +259,25 @@ fn parse_strict_upstream_pair(token: &str) -> Result<UpstreamOverride, ResolveUp
 }
 
 fn request_targets_4k(request_body: &Value) -> bool {
+    request_image_size(request_body).is_some_and(|size| size.trim().eq_ignore_ascii_case("4K"))
+}
+
+pub(crate) fn request_targets_8k(request_body: &Value) -> bool {
+    request_image_size(request_body)
+        .or_else(|| {
+            request_body
+                .pointer("/generationConfig/imageConfig/image_size")
+                .or_else(|| request_body.pointer("/generation_config/image_config/imageSize"))
+                .and_then(Value::as_str)
+        })
+        .is_some_and(|size| size.trim().eq_ignore_ascii_case("8K"))
+}
+
+fn request_image_size(request_body: &Value) -> Option<&str> {
     request_body
         .pointer("/generationConfig/imageConfig/imageSize")
         .or_else(|| request_body.pointer("/generation_config/image_config/image_size"))
         .and_then(Value::as_str)
-        .map(|value| value.trim().eq_ignore_ascii_case("4k"))
-        .unwrap_or(false)
 }
 
 fn validate_http_base_url(raw: &str) -> Result<(), ResolveUpstreamError> {

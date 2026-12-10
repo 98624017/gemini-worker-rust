@@ -3,6 +3,7 @@ use std::net::IpAddr;
 
 use anyhow::{Result, anyhow, ensure};
 use bytes::{Bytes, BytesMut};
+use image::DynamicImage;
 use image::ExtendedColorType;
 use image::ImageEncoder;
 use image::ImageFormat;
@@ -386,6 +387,19 @@ pub fn maybe_compress_png_bytes_result(
     }
 
     let dynamic = image::load_from_memory_with_format(bytes, ImageFormat::Png)?;
+    let has_transparent_pixels = match &dynamic {
+        DynamicImage::ImageLumaA8(image) => image.pixels().any(|pixel| pixel[1] < u8::MAX),
+        DynamicImage::ImageRgba8(image) => image.pixels().any(|pixel| pixel[3] < u8::MAX),
+        DynamicImage::ImageLumaA16(image) => image.pixels().any(|pixel| pixel[1] < u16::MAX),
+        DynamicImage::ImageRgba16(image) => image.pixels().any(|pixel| pixel[3] < u16::MAX),
+        _ => false,
+    };
+    if has_transparent_pixels {
+        return Ok(ImageOptimizationResult::Unchanged {
+            mime_type: normalized_mime,
+        });
+    }
+
     let rgb = dynamic.to_rgb8();
     let width = u16::try_from(rgb.width()).map_err(|_| anyhow!("image width too large"))?;
     let height = u16::try_from(rgb.height()).map_err(|_| anyhow!("image height too large"))?;

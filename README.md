@@ -13,11 +13,8 @@
 - 已实现同步 `generateContent` 转发
 - 已实现请求侧 `inlineData.data=http(s)://...` 拉图转 base64
 - 已实现响应侧 `thoughtSignature` 移除
-- 已实现多图结果只保留同一 candidate 中 payload 最大的图片
-- 已实现 `output=url`
-  - `legacy`
-  - `r2`
-  - `r2_then_legacy`
+- 已实现响应侧过滤 `thought: true` 思考草稿图，保留同一 candidate 中的多张正式成图
+- 已实现 `output=url`。支持原有图床，也可转存到 Cloudflare R2 或阿里云 OSS
 - 已实现 Go 风格 `admin` 路由与 Basic Auth
 - 已实现特殊上游 Markdown 图片结果归一化
 - 已实现请求侧内存缓存、磁盘缓存与后台桥接下载
@@ -125,6 +122,10 @@ export MALLOC_CONF="background_thread:true,dirty_decay_ms:100,muzzy_decay_ms:100
   默认 `https://magic666.top`
 - `UPSTREAM_API_KEY`
   必填；为空时请求返回 `401`
+- `GEMINI_8K_BLOCKED_UPSTREAM_HOSTS`
+  默认留空。填逗号分隔的上游主机名或 IP，例如 `api-a.example.com,api-b.example.com`。
+  当本次选定的上游 host 精确命中列表，且 Gemini 请求的 `generationConfig.imageConfig.imageSize` 为 `8K`（大小写均可），代理直接返回 HTTP `503`。
+  对接 New API 时，将重试次数设为至少 `1`，并将 `503` 保留在重试状态码范围内。要让首次重试切到可生成 8K 的渠道，将可用渠道配置在同一模型和分组的下一档优先级。
 - `UPSTREAM_TIMEOUT_MS`
   上游请求总超时，默认 `600000`。MAI 和 DouDou Seedream 5.5 的请求体读取、任务提交与轮询共享此预算
 - `UPSTREAM_CONNECT_TIMEOUT_MS`
@@ -170,14 +171,11 @@ export MALLOC_CONF="background_thread:true,dirty_decay_ms:100,muzzy_decay_ms:100
   直链；默认关闭。非空时，会把上游直链包装为
   `${OPENAI_IMAGE_UPSTREAM_URL_PROXY_PREFIX}<escaped-url>`
 - `PROXY_STANDARD_OUTPUT_URLS`
-  默认开启；控制标准链路里 `legacy` / `r2_then_legacy` 回退到 `legacy`
-  时是否包装代理前缀
-- `PROXY_R2_OUTPUT_URLS`
-  支持 `0/1`；仅影响标准链路和 `POST /v1/images/generations`
-  里由 `r2` 上传成功后返回的 URL 是否包装代理前缀。
-  未显式设置时，如果 `EXTERNAL_IMAGE_PROXY_PREFIX` 非空，或 `PUBLIC_BASE_URL`
-  可推导出代理前缀，且 `PROXY_STANDARD_OUTPUT_URLS` 没被关闭，则默认开启；
-  否则默认关闭
+  默认开启，控制原有图床上传结果是否包装代理前缀，也适用于转存失败后回退到原有图床的结果。
+- `PROXY_BUCKET_OUTPUT_URLS`
+  用 `1` 为转存桶 URL 包装代理前缀，用 `0` 关闭。适用于标准链路和 `POST /v1/images/generations`。
+  未设置时读取旧变量 `PROXY_R2_OUTPUT_URLS`。两个变量均未设置时，存在代理前缀且
+  `PROXY_STANDARD_OUTPUT_URLS` 开启才默认开启。
 - `SLOW_LOG_THRESHOLD_MS`
   默认 `100000`；`0` 表示关闭慢请求日志
 - `PROXY_SPECIAL_UPSTREAM_URLS`
@@ -185,7 +183,8 @@ export MALLOC_CONF="background_thread:true,dirty_decay_ms:100,muzzy_decay_ms:100
   `tianyue.xyz` 及其子域的 URL 是否包装公共代理前缀
 - `ENABLE_IMAGE_COMPRESSION`
   默认关闭；开启后，响应侧 PNG 图片超过 `15MiB` 时会尝试转成
-  `4:4:4 / quality=97` 的 JPEG，以降低上传图床 / R2 或返回 base64 的体积
+  `4:4:4 / quality=97` 的 JPEG，以降低上传图片或返回 base64 的体积。
+  含透明像素的 PNG 保留原始图片。
 - `IMAGE_COMPRESSION_JPEG_QUALITY`
   默认 `97`；仅在 `ENABLE_IMAGE_COMPRESSION=true` 时生效，范围 `1-100`。
   数值越大，压缩越轻，生成的 JPEG 一般越大；想把 `4.xMB` 往 `7MB+`
@@ -245,9 +244,9 @@ export MALLOC_CONF="background_thread:true,dirty_decay_ms:100,muzzy_decay_ms:100
 ### `output=url`
 
 - `IMAGE_HOST_MODE`
-  - `legacy`
-  - `r2`
-  - `r2_then_legacy`
+  - `legacy`（默认）使用原有图床。
+  - `bucket` 使用配置的转存桶。旧值 `r2` 是此模式的别名。
+  - `bucket_then_legacy` 先使用转存桶，上传失败时回退到原有图床。旧值 `r2_then_legacy` 是此模式的别名。
 - `UPLOAD_TIMEOUT_MS`
   默认 `20000`
 - `UPLOAD_TLS_HANDSHAKE_TIMEOUT_MS`
@@ -274,7 +273,12 @@ export MALLOC_CONF="background_thread:true,dirty_decay_ms:100,muzzy_decay_ms:100
 - `4GiB`: `inline=12MiB`，`request_hot=40MiB`，`global_hot=768MiB`
 - `8GiB`: `inline=16MiB`，`request_hot=64MiB`，`global_hot=1536MiB`
 
-R2 模式和 DouDou、AI666 固定比例的 2K 图片交付需要以下配置：
+### 转存桶
+
+`OBJECT_STORAGE_PROVIDER` 为所有转存桶上传选择供应商。默认 `r2`，也可以设置为 `oss`。
+DouDou 和 AI666 的固定比例 2K 图片在所有 `IMAGE_HOST_MODE` 模式下都上传到所选的桶。
+
+#### Cloudflare R2
 
 - `R2_ENDPOINT`
 - `R2_BUCKET`
@@ -282,9 +286,20 @@ R2 模式和 DouDou、AI666 固定比例的 2K 图片交付需要以下配置：
 - `R2_SECRET_ACCESS_KEY`
 - `R2_PUBLIC_BASE_URL`
 - `R2_OBJECT_PREFIX`
-  默认 `images`
+  可选，默认 `images`。
 
-行为规则：
+#### 阿里云 OSS
+
+- `OSS_ENDPOINT` 填地域 endpoint，例如 `https://oss-cn-hangzhou.aliyuncs.com`。也可以使用同地域的内网 endpoint。
+- `OSS_BUCKET` 填桶名，`OSS_REGION` 填实际地域 ID，例如 `cn-hangzhou`。
+- `OSS_ACCESS_KEY_ID` 和 `OSS_ACCESS_KEY_SECRET` 是有写入权限的 AccessKey。
+- `OSS_PUBLIC_BASE_URL` 填调用方或图片代理可读取的地址，例如已配置的桶域名或 CDN 域名。
+- `OSS_OBJECT_PREFIX` 可选，默认 `images`。
+
+代理将桶名加到 `OSS_ENDPOINT` 的域名前，并使用 OSS 原生 V4 签名上传。
+对象地址使用 `OSS_PUBLIC_BASE_URL/<objectKey>`，对应的 R2 地址使用 `R2_PUBLIC_BASE_URL/<objectKey>`。
+
+### 图片交付规则
 
 - 代理前缀解析优先级：
   `EXTERNAL_IMAGE_PROXY_PREFIX` > `${PUBLIC_BASE_URL}/proxy/image?url=`
@@ -303,33 +318,26 @@ R2 模式和 DouDou、AI666 固定比例的 2K 图片交付需要以下配置：
   `seedream-5-pro-1K/2K`；缺失或其他 `size` 保持模型不变。
   `seedream-5.5` 固定改写为 `seedream-5.5-2K`，不依赖 `size`；已有上游模型名保持不变。
   参考图字段 `image`、`images`、`reference_images` 合并后统一发送为 `images`，
-  未传参考图时不添加该字段。本层默认最多接受 6 张参考图；天悦和 MAI Seedream 5.5 渠道各自最多接受 10 张。
+  未传参考图时不添加该字段。本层默认及各渠道均最多接受 10 张参考图。
 - 上游 host 为 `us.ai666.live` 且模型以 `seedream-` 或 `doubao-seedream-` 开头时，
   以 JSON 发送到 `/v1/images/generations`，`response_format` 为 `url`。
   此规则优先于 `OPENAI_IMAGE_EDITS_UPSTREAM_DOMAINS` 和 `OPENAI_IMAGE_B64_JSON_UPSTREAM_DOMAINS`。
 - 上游 host 为 `us.ai666.live` 且模型为 `seedream-5.5` 时，复用同步图片接口：
   `size=1K/2K` 改为上游 `resolution`，参考图合并为 `images`，最多 10 张。
-  2K 固定比例按下方共享尺寸表发送像素 `size`，出图后校准为对应的 PNG 尺寸并上传 R2。
+  2K 固定比例按下方共享尺寸表发送像素 `size`，出图后校准为对应的 PNG 尺寸并上传转存桶。
 - 上游 host 为 `888api.xin` 且模型为 `seedream-5.5` 时，文生图和参考图均同步提交到 JSON
   `/v1/images/generations`。代理将 `aspect_ratio` 换算为 2K 像素尺寸，最多接受 10 张 HTTPS 参考图。
 - 上游 host 为 `dou.7887.mom` 且模型为 `seedream-5.5` 时，提交 JSON 到
   `/v1/images/generations`，固定请求 `quality=2K`，传递 `aspect_ratio`，最多接受 10 张参考图并统一为 `images`。
   异步任务通过 `GET /v1/images/{id}` 等待完成。对下方 888API 尺寸表涵盖的八个固定比例，
-  代理按表等比缩放并居中裁切成 PNG，直接上传 R2，再通过 `data[].url` 返回成品地址。
-  这些比例在提交任务前校验 R2 配置。表外比例直接返回上游图片地址。
+  代理按表等比缩放并居中裁切成 PNG，直接上传转存桶，再通过 `data[].url` 返回成品地址。
+  这些比例在提交任务前校验转存桶配置。表外比例直接返回上游图片地址。
 - 其余 `POST /v1/images/generations` 请求包含参考图时，若上游 host 命中
   `OPENAI_IMAGE_EDITS_UPSTREAM_DOMAINS`，上游路径会改为 `/v1/images/edits`
   并转为 multipart；参考图字段兼容 `image`、`images`、`reference_images`
   - `sub1.yfeng.wang` 的编辑表单省略 `response_format`，单张图用 `image`，多张图各用一个 `image[]`
-- 标准链路里，`legacy` 上传结果会在 `PROXY_STANDARD_OUTPUT_URLS=true` 时包装代理前缀
-- `r2` 成功后真实 URL 为 `R2_PUBLIC_BASE_URL/<objectKey>`
-- 标准链路和 `POST /v1/images/generations` 里，`r2` 成功后是否包装代理前缀，
-  由 `PROXY_R2_OUTPUT_URLS` 控制；未显式设置时，会跟随
-  `EXTERNAL_IMAGE_PROXY_PREFIX` / `PUBLIC_BASE_URL` 是否能解析出代理前缀，
-  但仍会继承 `PROXY_STANDARD_OUTPUT_URLS=0` 的关闭态
-- `r2_then_legacy` 先尝试 R2，失败后回退 legacy
 - `aiapidev` / Markdown 特殊上游结果受 `PROXY_SPECIAL_UPSTREAM_URLS` 控制
-- 上传失败统一走 fail-open，保留原始 base64
+- 标准 `output=url` 链路在上传失败时保留原始 base64。
 
 ## 示例
 
@@ -351,7 +359,7 @@ curl --fail-with-body --silent --show-error \
 未提供原生 `size` 的 2K 请求按 `aspect_ratio` 查共享尺寸表，缺省比例取 `1:1`。
 该模型只支持 1K、2K，且每次只返回一张图。`seed`、`watermark` 等未在 [上游图片文档](https://us.ai666.live/docs#image)承诺的字段不保证生效。
 成功时返回 `created`、`data[].url` 和固定兼容 `usage`。
-匹配共享尺寸表的 2K 请求在提交前校验 R2 配置，`data[].url` 返回对齐后的成品地址。1K 和表外尺寸沿用原有交付规则。
+匹配共享尺寸表的 2K 请求在提交前校验转存桶配置，`data[].url` 返回对齐后的成品地址。1K 和表外尺寸沿用原有交付规则。
 
 ### 888API Seedream 5.5
 
@@ -419,6 +427,21 @@ curl -sS \
   -H 'Content-Type: application/json' \
   -d '{"output":"url","contents":[{"parts":[{"text":"hello"}]}]}' \
   'http://127.0.0.1:8787/v1beta/models/demo:generateContent'
+```
+
+### 使用阿里云 OSS 转存
+
+按桶所在地域替换示例值，再用这些环境变量启动代理。普通上传需要失败回退时，设 `IMAGE_HOST_MODE=bucket_then_legacy`。
+
+```bash
+export IMAGE_HOST_MODE="bucket"
+export OBJECT_STORAGE_PROVIDER="oss"
+export OSS_ENDPOINT="https://oss-cn-hangzhou.aliyuncs.com"
+export OSS_BUCKET="my-image-bucket"
+export OSS_REGION="cn-hangzhou"
+export OSS_ACCESS_KEY_ID="replace-me"
+export OSS_ACCESS_KEY_SECRET="replace-me"
+export OSS_PUBLIC_BASE_URL="https://img.example.com"
 ```
 
 ### `aiapidev` 特殊兼容
