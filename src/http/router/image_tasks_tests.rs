@@ -16,10 +16,12 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 mod doudou;
+mod mai_token_nb3;
 
 const TIMER_TICK: Duration = Duration::from_millis(1);
 const PROXY_PREFIX: &str = "https://proxy.example/base/proxy/image?url=";
 const EXTERNAL_PROXY_PREFIX: &str = "https://external.example/base/proxy/image?url=";
+const TEST_CDN_HOST: &str = "cdn.images.test";
 
 #[derive(Clone, Debug)]
 struct CapturedRequest {
@@ -32,28 +34,37 @@ struct CapturedRequest {
 #[derive(Clone, Debug)]
 struct MockReply {
     status: StatusCode,
-    body: String,
+    content_type: &'static str,
+    // None 模拟已收到响应头、正文一直没有送达。
+    body: Option<Vec<u8>>,
 }
 
 impl MockReply {
     fn json(body: Value) -> Self {
-        Self {
-            status: StatusCode::OK,
-            body: body.to_string(),
-        }
+        Self::status(StatusCode::OK, body)
     }
 
     fn status(status: StatusCode, body: Value) -> Self {
         Self {
             status,
-            body: body.to_string(),
+            content_type: "application/json",
+            body: Some(serde_json::to_vec(&body).unwrap()),
         }
     }
 
     fn raw(status: StatusCode, body: &str) -> Self {
         Self {
             status,
-            body: body.to_string(),
+            content_type: "application/json",
+            body: Some(body.as_bytes().to_vec()),
+        }
+    }
+
+    fn image(content_type: &'static str, body: Vec<u8>) -> Self {
+        Self {
+            status: StatusCode::OK,
+            content_type,
+            body: Some(body),
         }
     }
 }
@@ -113,10 +124,15 @@ impl Harness {
         config.external_image_proxy_prefix = EXTERNAL_PROXY_PREFIX.to_string();
         config.openai_image_upstream_url_proxy_prefix = PROXY_PREFIX.to_string();
         config.proxy_standard_output_urls = true;
+        config.legacy_uguu_upload_url = format!("http://{upstream_addr}/upload/uguu");
+        config.legacy_kefan_upload_url = format!("http://{upstream_addr}/upload/kefan");
+        config.inline_data_url_memory_cache_max_bytes = 0;
+        config.inline_data_url_background_fetch_total_timeout = Duration::ZERO;
         configure(&mut config);
 
         let upstream_client = reqwest::Client::builder()
             .no_proxy()
+            .timeout(config.upstream_timeout)
             .resolve("api.mai-token.com", upstream_addr)
             .resolve("api.mai-token.com.evil.example", upstream_addr)
             .resolve("dou.7887.mom", upstream_addr)
@@ -124,13 +140,23 @@ impl Harness {
             .resolve("other.example", upstream_addr)
             .build()
             .unwrap();
+        let image_client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve(TEST_CDN_HOST, upstream_addr)
+            .build()
+            .unwrap();
         let state = AppState {
             config: Arc::new(config.clone()),
             upstream_client,
-            image_client: reqwest::Client::builder().no_proxy().build().unwrap(),
-            uploader: Arc::new(Uploader::new(reqwest::Client::new(), config.clone())),
+            image_client: image_client.clone(),
+            uploader: Arc::new(Uploader::new(image_client.clone(), config.clone())),
             admin: Some(Arc::new(AdminState::new("admin-test".to_string()))),
-            request_inline_data_fetch_service: None,
+            request_inline_data_fetch_service: InlineDataUrlFetchService::from_config(
+                &config,
+                image_client.clone(),
+                crate::image_io::REQUEST_MAX_IMAGE_BYTES,
+                false,
+            ),
             response_inline_data_fetch_service: None,
             blob_runtime: Arc::new(crate::test_blob_runtime(1024)),
             upstream_block_cache: UpstreamBlockCache::new(
@@ -158,7 +184,7 @@ impl Harness {
         Self {
             base_url: format!("http://{downstream_addr}"),
             upstream_port: upstream_addr.port(),
-            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            client: image_client,
             mock,
             servers: vec![upstream_server, downstream_server],
         }
@@ -209,12 +235,11 @@ async fn mock_upstream(State(mock): State<MockState>, request: Request) -> Respo
             json!({"error": {"message": "unexpected request"}}),
         )
     });
-    (
-        reply.status,
-        [(CONTENT_TYPE, "application/json")],
-        reply.body,
-    )
-        .into_response()
+    let body = match reply.body {
+        Some(bytes) => Body::from(bytes),
+        None => Body::from_stream(futures_util::stream::pending::<std::io::Result<Bytes>>()),
+    };
+    (reply.status, [(CONTENT_TYPE, reply.content_type)], body).into_response()
 }
 
 async fn settle() {

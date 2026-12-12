@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
@@ -16,6 +17,21 @@ use crate::request_scan::scan_request_image_urls;
 
 const MAX_CONCURRENT_REQUEST_IMAGE_FETCHES: usize = 4;
 type CacheObserver = Arc<dyn Fn(&str, bool) + Send + Sync>;
+
+#[derive(Debug)]
+pub(crate) struct RequestImageFetchError(String);
+
+impl fmt::Display for RequestImageFetchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+// 缓存合并下载时可能只保留错误文本，标记下载阶段并保留原错误链。
+fn mark_fetch_error(error: anyhow::Error) -> anyhow::Error {
+    let context = RequestImageFetchError(error.to_string());
+    error.context(context)
+}
 
 #[derive(Clone, Debug)]
 pub struct RequestReplacement {
@@ -134,7 +150,7 @@ async fn fetch_request_image(
 ) -> Result<(String, FetchedBlob, RequestImageWorkDurations)> {
     let fetched = if let Some(fetch_service) = &services.fetch_service {
         let fetch_started = std::time::Instant::now();
-        let fetched = fetch_service.fetch(&url).await?;
+        let fetched = fetch_service.fetch(&url).await.map_err(mark_fetch_error)?;
         let fetch_work_ms = fetch_started.elapsed().as_millis() as i64;
         if let Some(observer) = &services.cache_observer {
             observer(&url, fetched.from_cache);
@@ -167,7 +183,8 @@ async fn fetch_request_image(
             services.max_image_bytes,
             services.allow_private_networks,
         )
-        .await?;
+        .await
+        .map_err(mark_fetch_error)?;
         let fetch_work_ms = fetch_started.elapsed().as_millis() as i64;
         let store_started = std::time::Instant::now();
         let fetched = if services.enable_webp_optimization {

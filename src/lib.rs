@@ -8,6 +8,7 @@ pub mod grsai;
 pub mod http;
 pub mod image_io;
 pub mod mai_token;
+mod mai_token_nb3;
 mod midjourney;
 pub mod openai_image;
 pub mod provider;

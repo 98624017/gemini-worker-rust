@@ -5,6 +5,7 @@ use anyhow::{Result, anyhow, ensure};
 use bytes::{Bytes, BytesMut};
 use image::DynamicImage;
 use image::ExtendedColorType;
+use image::ImageDecoder;
 use image::ImageEncoder;
 use image::ImageFormat;
 use image::ImageReader;
@@ -29,6 +30,7 @@ pub const DEFAULT_JPEG_QUALITY: u8 = 97;
 const MAX_RESIZE_SOURCE_EDGE: u32 = 8192;
 const MAX_RESIZE_TARGET_EDGE: u32 = 4096;
 const MAX_RESIZE_DECODE_BYTES: u64 = 128 * 1024 * 1024;
+const NB3_MAX_INPUT_PIXELS: u64 = 67_108_864;
 
 #[derive(Clone, Debug)]
 pub struct FetchedInlineData {
@@ -372,6 +374,98 @@ pub fn maybe_compress_png_bytes_with_options(
         .map(|result| result.into_optimized_image(bytes))
 }
 
+fn has_nonopaque_alpha<T: PartialEq>(
+    samples: &[T],
+    pixel_stride: usize,
+    alpha_width: usize,
+    opaque: T,
+) -> bool {
+    samples.chunks_exact(pixel_stride).any(|pixel| {
+        pixel[pixel_stride - alpha_width..]
+            .iter()
+            .any(|value| *value != opaque)
+    })
+}
+
+fn has_transparent_pixels(image: &DynamicImage) -> bool {
+    match image {
+        DynamicImage::ImageLumaA8(image) => has_nonopaque_alpha(image.as_raw(), 2, 1, u8::MAX),
+        DynamicImage::ImageRgba8(image) => has_nonopaque_alpha(image.as_raw(), 4, 1, u8::MAX),
+        DynamicImage::ImageLumaA16(image) => has_nonopaque_alpha(image.as_raw(), 2, 1, u16::MAX),
+        DynamicImage::ImageRgba16(image) => has_nonopaque_alpha(image.as_raw(), 4, 1, u16::MAX),
+        _ => false,
+    }
+}
+
+fn check_nb3_pixel_count(width: u32, height: u32) -> Result<()> {
+    ensure!(
+        u64::from(width) * u64::from(height) <= NB3_MAX_INPUT_PIXELS,
+        "upscale reference exceeds {NB3_MAX_INPUT_PIXELS} pixels"
+    );
+    Ok(())
+}
+
+fn inspect_upscale_png(bytes: &[u8], check_alpha: bool) -> Result<bool> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    if check_alpha {
+        decoder.set_transformations(png::Transformations::EXPAND);
+    }
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    let mut reader = decoder.read_info()?;
+    let (color, depth) = reader.output_color_type();
+    let scan_alpha =
+        check_alpha && matches!(color, png::ColorType::GrayscaleAlpha | png::ColorType::Rgba);
+    check_nb3_pixel_count(reader.info().width, reader.info().height)?;
+    let sample_bytes = if depth == png::BitDepth::Sixteen {
+        2
+    } else {
+        1
+    };
+    let pixel_bytes = color.samples() * sample_bytes;
+    let mut transparent = false;
+    // 所有档位都读完像素和结束块，Adam7 也无需拼回完整画布。
+    while let Some(row) = reader.next_interlaced_row()? {
+        if scan_alpha && !transparent {
+            transparent = has_nonopaque_alpha(row.data(), pixel_bytes, sample_bytes, u8::MAX);
+        }
+    }
+    reader.finish()?;
+    Ok(transparent)
+}
+
+pub(crate) fn upscale_image_format(mime: &str) -> Option<ImageFormat> {
+    match mime {
+        "image/png" => Some(ImageFormat::Png),
+        "image/jpeg" => Some(ImageFormat::Jpeg),
+        "image/webp" => Some(ImageFormat::WebP),
+        "image/gif" => Some(ImageFormat::Gif),
+        _ => None,
+    }
+}
+
+pub(crate) fn inspect_upscale_reference(
+    bytes: &[u8],
+    format: ImageFormat,
+    check_alpha: bool,
+) -> Result<bool> {
+    if format == ImageFormat::Png {
+        return inspect_upscale_png(bytes, check_alpha);
+    }
+    // JPEG 解码器对丢失结尾的文件容错，超分提交前还要确认图像已经结束。
+    if format == ImageFormat::Jpeg {
+        ensure!(
+            bytes.windows(2).rev().any(|pair| pair == [0xff, 0xd9]),
+            "incomplete JPEG"
+        );
+    }
+    let decoder = ImageReader::with_format(Cursor::new(bytes), format).into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    check_nb3_pixel_count(width, height)?;
+    let image = DynamicImage::from_decoder(decoder)?;
+    Ok(check_alpha && format == ImageFormat::WebP && has_transparent_pixels(&image))
+}
+
 pub fn maybe_compress_png_bytes_result(
     bytes: &[u8],
     mime_type: &str,
@@ -387,14 +481,7 @@ pub fn maybe_compress_png_bytes_result(
     }
 
     let dynamic = image::load_from_memory_with_format(bytes, ImageFormat::Png)?;
-    let has_transparent_pixels = match &dynamic {
-        DynamicImage::ImageLumaA8(image) => image.pixels().any(|pixel| pixel[1] < u8::MAX),
-        DynamicImage::ImageRgba8(image) => image.pixels().any(|pixel| pixel[3] < u8::MAX),
-        DynamicImage::ImageLumaA16(image) => image.pixels().any(|pixel| pixel[1] < u16::MAX),
-        DynamicImage::ImageRgba16(image) => image.pixels().any(|pixel| pixel[3] < u16::MAX),
-        _ => false,
-    };
-    if has_transparent_pixels {
+    if has_transparent_pixels(&dynamic) {
         return Ok(ImageOptimizationResult::Unchanged {
             mime_type: normalized_mime,
         });
@@ -435,6 +522,17 @@ pub fn maybe_convert_png_bytes_to_lossless_webp_with_threshold(
     }
 
     let dynamic = image::load_from_memory_with_format(bytes, ImageFormat::Png)?;
+    // WebP 的 8 位 Alpha 会把部分接近满值的 16 位透明像素舍入为不透明。
+    if matches!(
+        &dynamic,
+        DynamicImage::ImageLumaA16(_) | DynamicImage::ImageRgba16(_)
+    ) && has_transparent_pixels(&dynamic)
+    {
+        return Ok(OptimizedImage {
+            mime_type: normalized_mime,
+            bytes: Bytes::copy_from_slice(bytes),
+        });
+    }
     let rgba = dynamic.to_rgba8();
     let mut encoded = Vec::new();
     WebPEncoder::new_lossless(&mut encoded).write_image(
@@ -487,9 +585,79 @@ mod tests {
     use image::{DynamicImage, ExtendedColorType, ImageEncoder, ImageFormat, Rgb, RgbImage};
 
     use super::{
-        DEFAULT_JPEG_QUALITY, maybe_compress_png_bytes_with_options,
-        maybe_compress_png_bytes_with_threshold, resize_to_png,
+        DEFAULT_JPEG_QUALITY, inspect_upscale_reference, maybe_compress_png_bytes_with_options,
+        maybe_compress_png_bytes_with_threshold,
+        maybe_convert_png_bytes_to_lossless_webp_with_threshold, resize_to_png,
     };
+
+    #[test]
+    fn mai_token_nb3_upscale_detects_real_alpha_in_png_and_webp() {
+        for format in [ImageFormat::Png, ImageFormat::WebP] {
+            for alpha in [u8::MAX, u8::MAX - 1] {
+                let image = image::RgbaImage::from_fn(2, 1, |x, _| {
+                    image::Rgba([1, 2, 3, if x == 0 { u8::MAX } else { alpha }])
+                });
+                let mut encoded = Vec::new();
+                image
+                    .write_to(&mut Cursor::new(&mut encoded), format)
+                    .unwrap();
+                assert_eq!(
+                    inspect_upscale_reference(&encoded, format, true).unwrap(),
+                    alpha < u8::MAX
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mai_token_nb3_upscale_accepts_opaque_png_above_128_mib_decoded() {
+        let (width, height) = (8192, 4097);
+        let mut encoded = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut encoded, width, height);
+            encoder.set_color(png::ColorType::Indexed);
+            encoder.set_depth(png::BitDepth::One);
+            encoder.set_palette([10, 20, 30, 40, 50, 60].as_slice());
+            encoder.set_trns([255, 0].as_slice());
+            let mut writer = encoder.write_header().unwrap();
+            // 只用了不透明色，位图本身占 4 MiB，展开 RGBA 超过 128 MiB。
+            writer
+                .write_image_data(&vec![0; (width / 8 * height) as usize])
+                .unwrap();
+        }
+        assert!(!inspect_upscale_reference(&encoded, ImageFormat::Png, true).unwrap());
+    }
+
+    #[test]
+    fn mai_token_nb3_upscale_preserves_nearly_opaque_16bit_png_during_materialization() {
+        let rgba = image::ImageBuffer::from_pixel(128, 128, image::Rgba([1, 2, 3, u16::MAX - 1]));
+        let gray = image::ImageBuffer::from_pixel(128, 128, image::LumaA([1, u16::MAX - 1]));
+        for image in [
+            DynamicImage::ImageRgba16(rgba),
+            DynamicImage::ImageLumaA16(gray),
+        ] {
+            let mut encoded = Vec::new();
+            image
+                .write_to(&mut Cursor::new(&mut encoded), ImageFormat::Png)
+                .unwrap();
+            let optimized =
+                maybe_convert_png_bytes_to_lossless_webp_with_threshold(&encoded, "image/png", 1)
+                    .unwrap();
+            assert_eq!(optimized.mime_type, "image/png");
+            assert!(inspect_upscale_reference(&optimized.bytes, ImageFormat::Png, true).unwrap());
+        }
+    }
+
+    #[test]
+    fn mai_token_nb3_upscale_rejects_damaged_alpha_inputs_and_invalid_jpeg_headers() {
+        for (format, header) in [
+            (ImageFormat::Png, b"\x89PNG\r\n\x1a\n".as_slice()),
+            (ImageFormat::WebP, b"RIFF\x00\x00\x00\x00WEBP"),
+            (ImageFormat::Jpeg, b"\xff\xd8\xff"),
+        ] {
+            assert!(inspect_upscale_reference(header, format, true).is_err());
+        }
+    }
 
     #[test]
     fn resize_to_png_center_crops_supported_formats_to_exact_size() {

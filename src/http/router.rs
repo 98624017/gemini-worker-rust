@@ -21,6 +21,7 @@ use crate::admin::{self, AdminLogEntry, AdminState, SanitizedAdminLog};
 use crate::blob_runtime::{BlobRuntime, BlobRuntimeConfig};
 use crate::cache::InlineDataUrlFetchService;
 use crate::config::{Config, SUBAPI_IMAGE_HOST};
+use crate::mai_token_nb3;
 use crate::provider::{ProviderKind, resolve_provider};
 use crate::request_encode::encode_request_body;
 use crate::request_materialize::{
@@ -43,6 +44,8 @@ use crate::upstream_block_cache::{
 };
 
 mod image_tasks;
+mod mai_token_nb3_images;
+mod mai_token_nb3_upscale;
 mod midjourney;
 mod seedream_delivery;
 
@@ -256,6 +259,20 @@ impl StdError for StructuredProxyError {}
 struct ReqwestProxyErrorClass {
     message: &'static str,
     kind: &'static str,
+}
+
+fn upstream_body_read_error(error: reqwest::Error) -> StructuredProxyError {
+    let (message, kind) = if error.is_timeout() {
+        (MSG_UPSTREAM_TIMEOUT, "upstream_timeout")
+    } else {
+        (MSG_READ_UPSTREAM_BODY_FAILED, "body_truncated")
+    };
+    StructuredProxyError::new(
+        message,
+        "read_upstream_body",
+        kind,
+        error.without_url().to_string(),
+    )
 }
 
 fn classify_standard_proxy_error_detail(err: &anyhow::Error) -> Option<StructuredProxyError> {
@@ -1189,7 +1206,7 @@ async fn forward_gemini_request(
     let admin_stats = state.admin.as_ref().map(|admin| admin.stats());
     let cache_tracking = build_request_cache_tracking(admin_stats);
 
-    match provider.kind() {
+    let (body, expected_upscale_images) = match provider.kind() {
         ProviderKind::Grsai => {
             return forward_grsai_gemini_request(
                 state,
@@ -1241,12 +1258,64 @@ async fn forward_gemini_request(
             admin_entry.status_code = response.status().as_u16();
             return Ok((response, admin_entry));
         }
-        ProviderKind::MaiToken | ProviderKind::Transparent => {}
-    }
+        ProviderKind::MaiToken if target_path == mai_token_nb3::MODEL_PATH => {
+            let invalid_input = |message| {
+                gemini_proxy_error_response(
+                    admin_entry.clone(),
+                    StatusCode::BAD_REQUEST,
+                    message,
+                    "validate_request",
+                    "invalid_request",
+                    message,
+                )
+            };
+            let route = match mai_token_nb3::route(&body) {
+                Ok(route) => route,
+                Err(message) => return Ok(invalid_input(message)),
+            };
+            match route {
+                mai_token_nb3::Route::Images => {
+                    let body = match mai_token_nb3::images_request(body, output_mode) {
+                        Ok(body) => body,
+                        Err(message) => return Ok(invalid_input(message)),
+                    };
+                    return mai_token_nb3_images::forward(
+                        &state,
+                        &resolved,
+                        body,
+                        output_mode,
+                        admin_entry,
+                        block_cache_key.as_ref(),
+                    )
+                    .await;
+                }
+                mai_token_nb3::Route::Upscale => match mai_token_nb3::upscale_request(body) {
+                    Ok((body, image_count)) => (body, Some(image_count)),
+                    Err(message) => return Ok(invalid_input(message)),
+                },
+                mai_token_nb3::Route::UnsupportedTransparent8k => {
+                    return Ok(reject_mai_token_nb3_transparent_8k(admin_entry));
+                }
+                mai_token_nb3::Route::SvgLayering => {
+                    let message = "当前渠道不支持可编辑 SVG 分层";
+                    return Ok(gemini_proxy_error_response(
+                        admin_entry,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        message,
+                        "select_upstream",
+                        "unsupported_image_task",
+                        message,
+                    ));
+                }
+                mai_token_nb3::Route::Passthrough => (body, None),
+            }
+        }
+        ProviderKind::MaiToken | ProviderKind::Transparent => (body, None),
+    };
 
     let request_image_prepare_started = Instant::now();
     let request_image_materialize_started = Instant::now();
-    let materialized = match materialize_request_images_with_services(
+    let mut materialized = match materialize_request_images_with_services(
         body,
         state.blob_runtime.as_ref(),
         &RequestMaterializeServices {
@@ -1265,9 +1334,54 @@ async fn forward_gemini_request(
             admin_entry.request_image_prepare_ms =
                 request_image_prepare_started.elapsed().as_millis() as i64;
             update_request_cache_hits(&mut admin_entry, &cache_tracking);
+            if expected_upscale_images.is_some()
+                && err.is::<crate::request_materialize::RequestImageFetchError>()
+            {
+                return Err(ForwardRequestFailure::new(
+                    StructuredProxyError::new(
+                        "下载高清放大参考图失败",
+                        "fetch_request_image",
+                        "image_download_failed",
+                        mai_token_nb3_images::transfer_detail(
+                            &err,
+                            "failed to download upscale reference",
+                        ),
+                    ),
+                    admin_entry,
+                ));
+            }
             return Err(ForwardRequestFailure::new(err, admin_entry));
         }
     };
+    if expected_upscale_images.is_some() {
+        let inspected =
+            mai_token_nb3_upscale::validate_inputs(&mut materialized, &state.blob_runtime).await;
+        match inspected {
+            Ok(false) => {}
+            Ok(true) => {
+                admin_entry.request_image_prepare_ms =
+                    request_image_prepare_started.elapsed().as_millis() as i64;
+                update_request_cache_hits(&mut admin_entry, &cache_tracking);
+                return Ok(reject_mai_token_nb3_transparent_8k(admin_entry));
+            }
+            Err(error) => {
+                admin_entry.request_image_prepare_ms =
+                    request_image_prepare_started.elapsed().as_millis() as i64;
+                update_request_cache_hits(&mut admin_entry, &cache_tracking);
+                if let Some(input) = error.downcast_ref::<StructuredProxyError>() {
+                    return Ok(gemini_proxy_error_response(
+                        admin_entry,
+                        StatusCode::BAD_REQUEST,
+                        input.message,
+                        input.stage,
+                        input.kind,
+                        &input.detail,
+                    ));
+                }
+                return Err(ForwardRequestFailure::new(error, admin_entry));
+            }
+        }
+    }
     let request_image_materialize_ms =
         request_image_materialize_started.elapsed().as_millis() as i64;
     let request_upstream = admin_enabled.then(|| {
@@ -1338,7 +1452,9 @@ async fn forward_gemini_request(
     if let Some(value) = accept_header {
         upstream_request = upstream_request.header(ACCEPT, value);
     }
-    upstream_request = upstream_request.header("x-goog-api-key", resolved.api_key.clone());
+    if expected_upscale_images.is_none() {
+        upstream_request = upstream_request.header("x-goog-api-key", resolved.api_key.clone());
+    }
     upstream_request =
         upstream_request.header(AUTHORIZATION, format!("Bearer {}", resolved.api_key));
 
@@ -1375,14 +1491,11 @@ async fn forward_gemini_request(
         .unwrap_or_default();
 
     let (response, response_durations) = match handle_non_stream_response(
+        &state,
+        &resolved,
         upstream_response,
         output_mode,
-        &state.image_client,
-        state.response_inline_data_fetch_service.as_ref(),
-        state.uploader.as_ref(),
-        state.blob_runtime.as_ref(),
-        state.config.as_ref(),
-        state.upstream_block_cache.as_ref(),
+        expected_upscale_images,
         block_cache_key.as_ref(),
     )
     .await
@@ -1413,7 +1526,7 @@ async fn forward_grsai_gemini_request(
     let params = match crate::grsai::extract_gemini_params(request.body(), raw_model, query) {
         Ok(params) => params,
         Err(err) if err.http_status == StatusCode::BAD_REQUEST => {
-            return Ok(grsai_proxy_error_response(
+            return Ok(gemini_proxy_error_response(
                 admin_entry,
                 StatusCode::BAD_REQUEST,
                 &err.message,
@@ -1423,7 +1536,7 @@ async fn forward_grsai_gemini_request(
             ));
         }
         Err(err) => {
-            return Ok(grsai_proxy_error_response(
+            return Ok(gemini_proxy_error_response(
                 admin_entry,
                 err.http_status,
                 downstream_grsai_error_message(&err),
@@ -1434,7 +1547,7 @@ async fn forward_grsai_gemini_request(
         }
     };
     if params.prompt.trim().is_empty() {
-        return Ok(grsai_proxy_error_response(
+        return Ok(gemini_proxy_error_response(
             admin_entry,
             StatusCode::BAD_REQUEST,
             "请求内容不能为空，请检查后再试",
@@ -1508,7 +1621,7 @@ async fn forward_grsai_gemini_request(
             } else {
                 "upstream_request_failed"
             };
-            return Ok(grsai_proxy_error_response(
+            return Ok(gemini_proxy_error_response(
                 admin_entry,
                 err.http_status,
                 downstream_grsai_error_message(&err),
@@ -1520,7 +1633,7 @@ async fn forward_grsai_gemini_request(
     };
 
     if !parsed.status.eq_ignore_ascii_case("succeeded") {
-        return Ok(grsai_proxy_error_response(
+        return Ok(gemini_proxy_error_response(
             admin_entry,
             StatusCode::BAD_GATEWAY,
             MSG_UPSTREAM_REQUEST_FAILED,
@@ -1535,7 +1648,7 @@ async fn forward_grsai_gemini_request(
     let image_url = match parsed.image_urls.first().cloned() {
         Some(image_url) => image_url,
         None => {
-            return Ok(grsai_proxy_error_response(
+            return Ok(gemini_proxy_error_response(
                 admin_entry,
                 StatusCode::BAD_GATEWAY,
                 MSG_UPSTREAM_REQUEST_FAILED,
@@ -1580,20 +1693,9 @@ async fn build_grsai_gemini_response(
             (final_url, mime_type)
         }
         OutputMode::Base64 => {
-            let fetched = if let Some(fetch_service) = fetch_service {
-                let fetched = fetch_service.fetch(image_url).await?;
-                crate::image_io::FetchedInlineData {
-                    mime_type: fetched.mime_type,
-                    bytes: fetched.bytes,
-                }
-            } else {
-                crate::image_io::fetch_image_as_inline_data(
-                    image_client,
-                    image_url,
-                    crate::image_io::DEFAULT_MAX_IMAGE_BYTES,
-                )
-                .await?
-            };
+            let fetched =
+                crate::response_rewrite::fetch_result_image(image_client, fetch_service, image_url)
+                    .await?;
             (
                 base64::engine::general_purpose::STANDARD.encode(fetched.bytes),
                 fetched.mime_type,
@@ -1683,7 +1785,19 @@ fn downstream_grsai_error_message(err: &crate::grsai::GrsaiError) -> &'static st
     MSG_UPSTREAM_REQUEST_FAILED
 }
 
-fn grsai_proxy_error_response(
+fn reject_mai_token_nb3_transparent_8k(admin_entry: AdminLogEntry) -> (Response, AdminLogEntry) {
+    let message = "当前上游渠道暂不支持 8K 透明图片，请重试其他渠道";
+    gemini_proxy_error_response(
+        admin_entry,
+        StatusCode::SERVICE_UNAVAILABLE,
+        message,
+        "select_upstream",
+        "upstream_8k_transparent_unsupported",
+        message,
+    )
+}
+
+fn gemini_proxy_error_response(
     mut admin_entry: AdminLogEntry,
     status: StatusCode,
     message: &str,
@@ -2263,18 +2377,17 @@ fn filename_from_url(raw_url: &str) -> Option<String> {
     Some(segment.to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_non_stream_response(
+    state: &AppState,
+    resolved: &ResolvedUpstream,
     upstream_response: reqwest::Response,
     output_mode: OutputMode,
-    image_client: &reqwest::Client,
-    fetch_service: Option<&Arc<InlineDataUrlFetchService>>,
-    uploader: &Uploader,
-    blob_runtime: &BlobRuntime,
-    config: &Config,
-    block_cache: Option<&Arc<UpstreamBlockCache>>,
+    expected_upscale_images: Option<usize>,
     block_cache_key: Option<&UpstreamBlockCacheKey>,
 ) -> Result<(Response, ResponseStageDurations)> {
+    let image_client = &state.image_client;
+    let fetch_service = state.response_inline_data_fetch_service.as_ref();
+    let config = state.config.as_ref();
     let response_started = Instant::now();
     let status = upstream_response.status();
     let content_type = upstream_response
@@ -2282,22 +2395,35 @@ async fn handle_non_stream_response(
         .get(CONTENT_TYPE)
         .cloned()
         .unwrap_or_else(|| HeaderValue::from_static("application/json"));
-    let body_bytes = upstream_response.bytes().await.map_err(|err| {
-        StructuredProxyError::new(
-            MSG_READ_UPSTREAM_BODY_FAILED,
-            "read_upstream_body",
-            "body_truncated",
-            err.to_string(),
-        )
-    })?;
+    let body_bytes = upstream_response
+        .bytes()
+        .await
+        .map_err(upstream_body_read_error)?;
 
     if !status.is_success() {
+        if expected_upscale_images.is_some() {
+            let response = mai_token_nb3_images::upstream_failure(
+                state,
+                resolved,
+                block_cache_key,
+                status,
+                &body_bytes,
+            )
+            .await;
+            return Ok((
+                response,
+                ResponseStageDurations {
+                    response_process_ms: response_started.elapsed().as_millis() as i64,
+                    upload_ms: 0,
+                },
+            ));
+        }
         let response_body_bytes = annotate_upstream_error_json(status, &body_bytes)
             .unwrap_or_else(|| body_bytes.to_vec());
         let upstream_status = StatusCode::from_u16(status.as_u16())?;
         let response_status = block_error_response_status(upstream_status, &response_body_bytes);
         maybe_store_upstream_block_error(
-            block_cache,
+            state.upstream_block_cache.as_ref(),
             block_cache_key,
             upstream_status,
             content_type.clone(),
@@ -2321,6 +2447,15 @@ async fn handle_non_stream_response(
 
     let json_body: Value = match serde_json::from_slice(&body_bytes) {
         Ok(body) => body,
+        Err(err) if expected_upscale_images.is_some() => {
+            return Err(StructuredProxyError::new(
+                MSG_PARSE_UPSTREAM_JSON_FAILED,
+                "parse_upstream_response",
+                "invalid_json",
+                err.to_string(),
+            )
+            .into());
+        }
         Err(_) => {
             let mut response = Response::new(Body::from(body_bytes));
             *response.status_mut() = StatusCode::from_u16(status.as_u16())?;
@@ -2336,20 +2471,43 @@ async fn handle_non_stream_response(
     };
 
     drop(body_bytes);
-    let final_json = normalize_special_markdown_image_response(
-        json_body,
-        output_mode,
-        image_client,
-        fetch_service,
-        config,
-    )
-    .await?;
+    let final_json = if expected_upscale_images.is_some() {
+        json_body
+    } else {
+        normalize_special_markdown_image_response(
+            json_body,
+            output_mode,
+            image_client,
+            fetch_service,
+            config,
+        )
+        .await?
+    };
     let mut final_json = normalize_gemini_response(final_json);
+    if let Some(count) = expected_upscale_images {
+        mai_token_nb3_upscale::prepare_result(
+            &mut final_json,
+            count,
+            output_mode,
+            image_client,
+            fetch_service,
+        )
+        .await?;
+    }
     optimize_inline_data_images(&mut final_json, config)?;
     let mut upload_ms = 0_i64;
     if output_mode == OutputMode::Url {
         let upload_started = Instant::now();
-        finalize_output_urls(&mut final_json, blob_runtime, uploader, config).await?;
+        finalize_output_urls(
+            &mut final_json,
+            &state.blob_runtime,
+            &state.uploader,
+            config,
+        )
+        .await?;
+        if expected_upscale_images.is_some() {
+            mai_token_nb3_upscale::verify_result_urls(&final_json)?;
+        }
         upload_ms = upload_started.elapsed().as_millis() as i64;
     }
     let final_body = serde_json::to_vec(&final_json)?;

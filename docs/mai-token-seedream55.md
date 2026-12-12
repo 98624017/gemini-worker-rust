@@ -11,7 +11,7 @@ MAI 标准图片入口不支持 `seed`，本适配固定采用其文档中的兼
 - 解析后的上游 host 精确为 `api.mai-token.com`。
 - 请求的 `model` 精确匹配 `seedream-5.5`、`doubao-seedream-5-0`、`seedream-5-pro` 或 `seedream-5.5-office`。
 
-`mai-token.com`、其他子域及 `api.mai-token.com.evil.example` 均不匹配。其他模型和 Gemini `generateContent` 请求沿用原有转发。上游配置可以包含 `/v1` 或尾斜杠，代理基于解析后的 origin 构造提交和查询路径。
+`mai-token.com`、其他子域及 `api.mai-token.com.evil.example` 均不匹配。上游配置可以包含 `/v1` 或尾斜杠，代理基于解析后的 origin 构造提交和查询路径。Gemini NB3 的独立路由见 [NB3 调用说明](mai-token-nb3.md)。
 
 上游地址和 API key 沿用现有环境变量或请求头覆盖格式。下面的请求头以 `baseUrl|apiKey` 选择 MAI，`YOUR_API_KEY` 是占位符。若已配置 `UPSTREAM_BASE_URL=https://api.mai-token.com`，也可只传 `Authorization: Bearer YOUR_API_KEY`。
 

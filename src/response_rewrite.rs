@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::cache::InlineDataUrlFetchService;
 use crate::config::Config;
-use crate::image_io::{DEFAULT_MAX_IMAGE_BYTES, fetch_image_as_inline_data};
+use crate::image_io::{DEFAULT_MAX_IMAGE_BYTES, FetchedInlineData, fetch_image_as_inline_data};
 use crate::upload::wrap_external_proxy_url;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +17,22 @@ pub enum OutputMode {
 pub fn normalize_gemini_response(mut body: Value) -> Value {
     remove_thought_signatures(&mut body);
     filter_thought_inline_images(body)
+}
+
+pub(crate) async fn fetch_result_image(
+    client: &reqwest::Client,
+    service: Option<&Arc<InlineDataUrlFetchService>>,
+    url: &str,
+) -> anyhow::Result<FetchedInlineData> {
+    if let Some(service) = service {
+        let fetched = service.fetch(url).await?;
+        Ok(FetchedInlineData {
+            mime_type: fetched.mime_type,
+            bytes: fetched.bytes,
+        })
+    } else {
+        fetch_image_as_inline_data(client, url, DEFAULT_MAX_IMAGE_BYTES).await
+    }
 }
 
 pub async fn normalize_special_markdown_image_response(
@@ -56,16 +72,7 @@ pub async fn normalize_special_markdown_image_response(
             })
         }
         OutputMode::Base64 => {
-            let fetched = if let Some(fetch_service) = fetch_service {
-                let fetched = fetch_service.fetch(&image_url).await?;
-                crate::image_io::FetchedInlineData {
-                    mime_type: fetched.mime_type,
-                    bytes: fetched.bytes,
-                }
-            } else {
-                fetch_image_as_inline_data(image_client, &image_url, DEFAULT_MAX_IMAGE_BYTES)
-                    .await?
-            };
+            let fetched = fetch_result_image(image_client, fetch_service, &image_url).await?;
             serde_json::json!({
                 "mimeType": fetched.mime_type,
                 "data": STANDARD.encode(fetched.bytes),
@@ -108,16 +115,7 @@ pub async fn normalize_aiapidev_task_response(
                 })
             }
             OutputMode::Base64 => {
-                let fetched = if let Some(fetch_service) = fetch_service {
-                    let fetched = fetch_service.fetch(&image_url).await?;
-                    crate::image_io::FetchedInlineData {
-                        mime_type: fetched.mime_type,
-                        bytes: fetched.bytes,
-                    }
-                } else {
-                    fetch_image_as_inline_data(image_client, &image_url, DEFAULT_MAX_IMAGE_BYTES)
-                        .await?
-                };
+                let fetched = fetch_result_image(image_client, fetch_service, &image_url).await?;
                 serde_json::json!({
                     "mimeType": fetched.mime_type,
                     "data": STANDARD.encode(fetched.bytes),

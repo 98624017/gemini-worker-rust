@@ -22,6 +22,7 @@
 - 已有可选的 Go/Rust 对照脚本
 - Magic FAST OpenAI 文生图调用说明见 [docs/magic-fast-openai.md](docs/magic-fast-openai.md)
 - MAI Seedream 5.5 调用说明见 [docs/mai-token-seedream55.md](docs/mai-token-seedream55.md)
+- MAI Nano Banana 3 的透明生图与高清放大见 [NB3 调用说明](docs/mai-token-nb3.md)
 
 ## 支持的上游 Provider
 
@@ -31,16 +32,16 @@
 | --- | --- | --- |
 | `grsai` | `grsai.com`、`*.grsai.com` | 同步单次请求到 `/v1/draw/nano-banana` |
 | `aiapidev` | `www.aiapipro.vip` | 创建任务并轮询结果 |
-| `mai-token` | 精确匹配 `api.mai-token.com` | OpenAI 请求中的 `seedream-5.5`、`doubao-seedream-5-0` 和 `seedream-5-pro` 均以 `seedream-5.5` 提交到 `/v1/videos` 并轮询 |
+| `mai-token` | 精确匹配 `api.mai-token.com` | Gemini NB3 的生成和编辑走同步 Images，高清放大走原生 Gemini。OpenAI 的 Seedream 任务按模型选择 MAI 图片或视频兼容接口并等待结果 |
 | `doudou` | 精确匹配 `dou.7887.mom`，模型为 `seedream-5.5` | 提交图片请求并处理异步结果 |
 | `transparent` | 其他上游 | 保持现有 Gemini/OpenAI 透明转发 |
 
-`mai-token` 的调用方继续使用 `POST /v1/images/generations`，传入原有的
+使用 MAI Seedream 兼容接口的调用方通过 `POST /v1/images/generations` 传入
 `size`、`aspect_ratio` 和 `image` 数组等字段。内部固定使用 `/v1/videos` 兼容图片任务接口，
 映射为 `quality=1440p`、`aspect_ratio`、`image_urls` 和可选 `seed`。
 代理在同一 HTTP 请求内等待任务完成，读取 `metadata.url`，
 统一返回 `created`、`data[].url` 和兼容 `usage`。本分支固定生成 `2K`，
-兼容 `size=1K`，拒绝 `4K`，参考图合计最多 10 张。其他模型及 Gemini 请求沿用原有转发。
+兼容 `size=1K`，拒绝 `4K`，参考图合计最多 10 张。
 完整参数、超时及任务错误字段见 [MAI Seedream 5.5 调用说明](docs/mai-token-seedream55.md)。
 
 `grsai` 支持 Gemini `generateContent` 和 OpenAI `/v1/images/generations`。
@@ -125,6 +126,7 @@ export MALLOC_CONF="background_thread:true,dirty_decay_ms:100,muzzy_decay_ms:100
 - `GEMINI_8K_BLOCKED_UPSTREAM_HOSTS`
   默认留空。填逗号分隔的上游主机名或 IP，例如 `api-a.example.com,api-b.example.com`。
   当本次选定的上游 host 精确命中列表，且 Gemini 请求的 `generationConfig.imageConfig.imageSize` 为 `8K`（大小写均可），代理直接返回 HTTP `503`。
+  MaiToken NB3 自带 8K 透明图的组合拦截。要保留该渠道的普通 8K，请将其主机留在此全量禁用名单之外。详见 [NB3 渠道重试](docs/mai-token-nb3.md#new-api-渠道重试)。
   对接 New API 时，将重试次数设为至少 `1`，并将 `503` 保留在重试状态码范围内。要让首次重试切到可生成 8K 的渠道，将可用渠道配置在同一模型和分组的下一档优先级。
 - `UPSTREAM_TIMEOUT_MS`
   上游请求总超时，默认 `600000`。MAI 和 DouDou Seedream 5.5 的请求体读取、任务提交与轮询共享此预算
