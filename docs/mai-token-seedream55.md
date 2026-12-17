@@ -1,10 +1,10 @@
-# MAI Seedream 5.5 调用说明
+# MAI 与 Mikoto Seedream 5.5 调用说明
 
-调用方统一向代理的 `POST /v1/images/generations` 发送 OpenAI 风格图片请求。旧模型走 MAI 的 `/v1/videos` 兼容接口，`seedream-5.5-office` 走 MAI 的图片接口。代理在同一 HTTP 请求内等待结果并返回图片 URL。
+调用方统一向代理的 `POST /v1/images/generations` 发送 OpenAI 风格图片请求。普通版 `seedream-5.5` 可由 NewAPI 选择 MAI 或 Mikoto。Office 固定预设走 MAI，手填宽高走 Mikoto。代理在同一 HTTP 请求内等待结果并返回图片 URL。
 
 MAI 标准图片入口不支持 `seed`，本适配固定采用其文档中的兼容入口。两个入口均可生成 Seedream 图片，`/v1/videos` 的路径名称不改变结果类型。本适配无需新增配置或选择协议。
 
-## 适用范围
+## MAI 适用范围
 
 只有同时满足以下条件才启用本适配：
 
@@ -71,7 +71,18 @@ curl --fail-with-body --silent --show-error \
 
 ## Office 接口请求
 
-在同一入口发送例如 `{"model":"seedream-5.5-office","prompt":"陶瓷狐狸，柔和自然光","size":"2K","response_format":"url"}`。
+NewAPI 按下表选取对应的 `baseUrl|apiKey` 渠道。MAI 保留客户端模型 ID，Mikoto 使用 NewAPI 映射后的模型 ID。两个渠道均使用代理的 `POST /v1/images/generations` 入口。
+
+| 用户选择 | 上游地址 | 客户端模型及尺寸 | 代理发送给上游 |
+| --- | --- | --- | --- |
+| 固定预设 | `https://api.mai-token.com` | `seedream-5.5-office`、`size: "3K"`、`aspect_ratio: "16:9"` | `doubao-seedream-5.5`、`size: "16:9"`、`resolution: "3K"` |
+| 旧版像素请求 | `https://api.mai-token.com` | `seedream-5.5-office`、`size: "2048x2048"` | 保留原有像素写法，不自动换渠道 |
+| 自定义尺寸 | `https://api.mikoto.vip` | `seedream-5.5-office-size`、`size: "750x8000"` | NewAPI 映射的模型、`size: "750x8000"` |
+| 普通版备用渠道 | `https://api.mikoto.vip` | `seedream-5.5`、`size: "2K"`、`aspect_ratio: "16:9"` | NewAPI 映射的模型、`size: "2560x1440"` |
+
+### MAI 固定预设
+
+新客户端用 `1K`、`2K` 或 `3K` 配合下列八种固定比例。旧客户端传入的像素尺寸仍按原规则校验并转发，MAI 实际出图可能与非预设尺寸不一致。
 
 | 字段 | 合同 |
 | --- | --- |
@@ -86,9 +97,35 @@ curl --fail-with-body --silent --show-error \
 
 代理将模型改写为 `doubao-seedream-5.5`，向 MAI 的 `POST /v1/images/generations` 发送 `async: true` 和 `Idempotency-Key`。上游同步出图时直接返回。异步任务用 `GET /v1/images/generations/{taskId}` 查询，恢复已有任务时也用这个上游路径和原密钥。结果从上游 `data[].url` 或 `urls` 读取。Office 的错误阶段使用 `mai_token_office_` 前缀，Admin 日志的 `upstreamMode` 为 `mai-token-office`。
 
+### Mikoto 普通版与自定义尺寸
+
+仅精确匹配 `api.mikoto.vip`。NewAPI 负责选用备用渠道并映射模型名，代理原样发送收到的 `model`。允许 `seedream-5.5` 和以 `seedream-5.5-` 开头的非空别名，保留 `seedream-5.5-office` 原路由。两种请求可映射到同一别名。未映射的 `seedream-5.5-office-size` 仍只接受像素，使用前应在 NewAPI 将它映射到渠道实际提供的模型。
+
+普通版的 `size: "2K"` 配合 `aspect_ratio`，按[共享 2K 尺寸表](../README.md#888api-seedream-55)转换成 `宽x高`，省略比例时取 `1:1`。支持 `1:1`、`3:4`、`4:3`、`9:16`、`16:9`、`2:3`、`3:2` 和 `21:9`。代理仅向上游发送像素 `size`，不再附带 `aspect_ratio`。其他档位和表外比例返回 400。省略 `size` 的原生请求（如单传 `aspect_ratio`）仍按原路径直通。
+
+以下为自定义尺寸的客户端请求示例。
+
+```json
+{
+  "model": "seedream-5.5-office-size",
+  "prompt": "整套详情页长图",
+  "size": "750x8000",
+  "image": ["https://images.example/product.png"],
+  "n": 1,
+  "watermark": false,
+  "response_format": "url"
+}
+```
+
+自定义尺寸按用户输入的宽高原样请求，即使像素和某个预设相同。单边为 1 到 8192 的整数，宽高比和总像素均含端点，分别为 `1:16` 至 `16:1` 和 `921,600` 至 `8,294,400`。越界、缺少像素尺寸或混传比例与档位时直接返回 400。该限制仅用于 Mikoto。
+
+提示词去除首尾空白后为 1 至 5000 字符。文生图可省略 `image`，图生图支持最多 6 个 HTTP(S) URL。每次只生成一张，使用 URL 返回格式，不支持流式输出。
+
+代理调用 `POST /v1/images/generations/async`，以原密钥向同一主机的 `GET /v1/images/tasks/{task_id}` 查询。`processing` 继续等待，`completed` 读取 `result.data[0].url` 或 `image_url`，`failed` 返回任务错误。代理按现有图片 URL 配置返回 `data[0].url`。诊断阶段前缀为 `mikoto_`。超时后可用错误中的 `upstream_task_id` 查询已有任务，避免重复计费。
+
 ## 提交、查询与超时
 
-兼容接口的提交和查询流程如下。两种协议共享下文的超时和查询重试规则。
+以下步骤适用于 MAI 视频兼容接口。MAI Office 和 Mikoto 共用下文的超时和查询重试规则。
 
 1. 校验并转换请求，向 MAI 发送 `POST /v1/videos`。
 2. 上游返回已完成结果时，直接构造成功响应。任务未完成时，读取 `id` 或 `task_id`，发送 `GET /v1/videos/{taskId}` 查询。

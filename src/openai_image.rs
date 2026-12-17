@@ -6,7 +6,7 @@ use url::Url;
 
 use crate::config::SUBAPI_IMAGE_HOST;
 
-const IMAGE_FIELD_ALIASES: [&str; 3] = ["reference_images", "images", "image"];
+pub(crate) const IMAGE_FIELD_ALIASES: [&str; 3] = ["reference_images", "images", "image"];
 const SEEDREAM_2K_SIZES: [(&str, (u32, u32)); 8] = [
     ("1:1", (2048, 2048)),
     ("3:4", (1728, 2304)),

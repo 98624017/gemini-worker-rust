@@ -12,6 +12,7 @@ const MAX_TASK_RESPONSE_BYTES: usize = 64 * 1024;
 pub(super) enum Protocol {
     MaiToken,
     MaiTokenOffice,
+    Mikoto,
     DouDou,
 }
 
@@ -20,6 +21,7 @@ impl Protocol {
         let prefix = match self {
             Self::MaiToken => "mai_token",
             Self::MaiTokenOffice => "mai_token_office",
+            Self::Mikoto => "mikoto",
             Self::DouDou => "doudou",
         };
         format!("{prefix}_{name}")
@@ -32,6 +34,8 @@ impl Protocol {
         url.set_path(match (self, task_id) {
             (Self::MaiToken, _) => "/v1/videos",
             (Self::MaiTokenOffice, _) => "/v1/images/generations",
+            (Self::Mikoto, None) => "/v1/images/generations/async",
+            (Self::Mikoto, Some(_)) => "/v1/images/tasks",
             (Self::DouDou, None) => "/v1/images/generations",
             (Self::DouDou, Some(_)) => "/v1/images",
         });
@@ -62,6 +66,7 @@ pub(super) async fn handle(
     entry.upstream_mode = match protocol {
         Protocol::MaiToken => "mai-token",
         Protocol::MaiTokenOffice => "mai-token-office",
+        Protocol::Mikoto => "mikoto",
         Protocol::DouDou => "doudou",
     }
     .into();
@@ -69,6 +74,7 @@ pub(super) async fn handle(
     let payload = match protocol {
         Protocol::MaiToken => crate::mai_token::build_request_body(&body),
         Protocol::MaiTokenOffice => crate::mai_token::build_office_request_body(&body),
+        Protocol::Mikoto => crate::mikoto::build_request_body(&body),
         Protocol::DouDou => crate::doudou::build_request_body(&body),
     };
     let payload = match payload {
@@ -86,7 +92,7 @@ pub(super) async fn handle(
         }
     };
     let target_dimensions = match protocol {
-        Protocol::MaiToken | Protocol::MaiTokenOffice => None,
+        Protocol::MaiToken | Protocol::MaiTokenOffice | Protocol::Mikoto => None,
         Protocol::DouDou => payload["aspect_ratio"]
             .as_str()
             .and_then(crate::openai_image::seedream_2k_dimensions),
@@ -209,6 +215,7 @@ async fn execute(
     let task_id = match protocol {
         Protocol::MaiToken => crate::mai_token::task_id(&submitted),
         Protocol::MaiTokenOffice => crate::mai_token::office_task_id(&submitted),
+        Protocol::Mikoto => crate::mikoto::task_id(&submitted),
         Protocol::DouDou => crate::doudou::task_id(&submitted),
     };
     if let Ok(task_id) = &task_id {
@@ -298,6 +305,7 @@ async fn task_result(
     let task_state = match protocol {
         Protocol::MaiToken => crate::mai_token::parse_task_state(body),
         Protocol::MaiTokenOffice => crate::mai_token::parse_office_task_state(body),
+        Protocol::Mikoto => crate::mikoto::parse_task_state(body),
         Protocol::DouDou => crate::doudou::parse_task_state(body),
     };
     match task_state.map_err(|error| {
@@ -340,6 +348,10 @@ async fn task_result(
                 Protocol::MaiToken | Protocol::MaiTokenOffice => {
                     crate::openai_image::extract_created_timestamp(body, now)
                 }
+                Protocol::Mikoto => crate::openai_image::extract_created_timestamp(
+                    body.get("result").unwrap_or(body),
+                    body["created_at"].as_i64().unwrap_or(now),
+                ),
                 Protocol::DouDou => body
                     .get("created_at")
                     .and_then(Value::as_i64)

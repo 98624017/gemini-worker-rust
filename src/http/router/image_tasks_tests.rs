@@ -17,6 +17,7 @@ use tokio::task::JoinHandle;
 
 mod doudou;
 mod mai_token_nb3;
+mod mikoto;
 
 const TIMER_TICK: Duration = Duration::from_millis(1);
 const PROXY_PREFIX: &str = "https://proxy.example/base/proxy/image?url=";
@@ -135,6 +136,8 @@ impl Harness {
             .timeout(config.upstream_timeout)
             .resolve("api.mai-token.com", upstream_addr)
             .resolve("api.mai-token.com.evil.example", upstream_addr)
+            .resolve("api.mikoto.vip", upstream_addr)
+            .resolve("api.mikoto.vip.evil.example", upstream_addr)
             .resolve("dou.7887.mom", upstream_addr)
             .resolve("dou.7887.mom.evil.example", upstream_addr)
             .resolve("other.example", upstream_addr)
@@ -897,8 +900,11 @@ async fn mai_office_accepts_synchronous_completion_without_polling() {
     }))])
     .await;
 
+    let mut preset = office_generation_body();
+    preset["size"] = json!("3K");
+    preset["aspect_ratio"] = json!("1:1");
     let response = harness
-        .request(office_generation_body())
+        .request(preset)
         .bearer_auth("selected-key")
         .send()
         .await
@@ -910,7 +916,13 @@ async fn mai_office_accepts_synchronous_completion_without_polling() {
         json!([{"url": proxy_url("https://img.example/office-sync.png")}])
     );
     assert_eq!(body["created"], 1796220123);
-    assert_eq!(harness.mock.requests.lock().await.len(), 1);
+    let requests = harness.mock.requests.lock().await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].uri, "/v1/images/generations");
+    assert_eq!(requests[0].body["model"], "doubao-seedream-5.5");
+    assert_eq!(requests[0].body["size"], "1:1");
+    assert_eq!(requests[0].body["resolution"], "3K");
+    assert!(requests[0].body.get("aspect_ratio").is_none());
 }
 
 #[tokio::test]

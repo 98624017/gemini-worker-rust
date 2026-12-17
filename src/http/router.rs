@@ -47,6 +47,7 @@ mod image_tasks;
 mod mai_token_nb3_images;
 mod mai_token_nb3_upscale;
 mod midjourney;
+mod request_image_error;
 mod seedream_delivery;
 
 #[cfg(test)]
@@ -1334,23 +1335,11 @@ async fn forward_gemini_request(
             admin_entry.request_image_prepare_ms =
                 request_image_prepare_started.elapsed().as_millis() as i64;
             update_request_cache_hits(&mut admin_entry, &cache_tracking);
-            if expected_upscale_images.is_some()
-                && err.is::<crate::request_materialize::RequestImageFetchError>()
-            {
-                return Err(ForwardRequestFailure::new(
-                    StructuredProxyError::new(
-                        "下载高清放大参考图失败",
-                        "fetch_request_image",
-                        "image_download_failed",
-                        mai_token_nb3_images::transfer_detail(
-                            &err,
-                            "failed to download upscale reference",
-                        ),
-                    ),
-                    admin_entry,
-                ));
-            }
-            return Err(ForwardRequestFailure::new(err, admin_entry));
+            return request_image_error::response(
+                admin_entry,
+                err,
+                expected_upscale_images.is_some(),
+            );
         }
     };
     if expected_upscale_images.is_some() {
@@ -1867,6 +1856,8 @@ async fn forward_openai_image_request(
         && crate::mai_token::is_seedream_55_request(&request_body)
     {
         Some(image_tasks::Protocol::MaiToken)
+    } else if crate::mikoto::matches(&resolved.base_url, &request_body) {
+        Some(image_tasks::Protocol::Mikoto)
     } else if crate::provider::is_doudou_base_url(&resolved.base_url)
         && crate::doudou::is_seedream_55_request(&request_body)
     {
@@ -1985,7 +1976,7 @@ async fn forward_openai_image_request(
             request_query.as_deref(),
         )
         .map_err(|err| ForwardRequestFailure::new(err, admin_entry.clone()))?;
-        let form = build_openai_image_edit_form(
+        let form = match build_openai_image_edit_form(
             &state.image_client,
             state.request_inline_data_fetch_service.as_ref(),
             cache_tracking.observer.as_ref(),
@@ -1993,7 +1984,13 @@ async fn forward_openai_image_request(
             &resolved.base_url,
         )
         .await
-        .map_err(|err| ForwardRequestFailure::new(err, admin_entry.clone()))?;
+        {
+            Ok(form) => form,
+            Err(err) => {
+                update_request_cache_hits(&mut admin_entry, &cache_tracking);
+                return request_image_error::response(admin_entry, err, false);
+            }
+        };
         let upstream_response = state
             .upstream_client
             .post(upstream_url)
@@ -2312,7 +2309,7 @@ async fn build_openai_image_edit_form(
         form = form.text(key.clone(), field_value);
     }
 
-    for image_url in image_urls {
+    for (index, image_url) in image_urls.into_iter().enumerate() {
         let image_url = image_url
             .as_str()
             .ok_or_else(|| anyhow!("image 中的图片地址必须是字符串"))?;
@@ -2322,7 +2319,10 @@ async fn build_openai_image_edit_form(
             cache_observer,
             image_url,
         )
-        .await?;
+        .await
+        .map_err(|err| {
+            crate::request_materialize::RequestImageFetchError::attach(err, Some(index + 1))
+        })?;
         let file_name = filename_from_url(image_url).unwrap_or_else(|| "image.png".to_string());
         let part = reqwest::multipart::Part::bytes(fetched.bytes.to_vec())
             .file_name(file_name)

@@ -33,8 +33,13 @@
 | `grsai` | `grsai.com`、`*.grsai.com` | 同步单次请求到 `/v1/draw/nano-banana` |
 | `aiapidev` | `www.aiapipro.vip` | 创建任务并轮询结果 |
 | `mai-token` | 精确匹配 `api.mai-token.com` | Gemini NB3 的生成和编辑走同步 Images，高清放大走原生 Gemini。OpenAI 的 Seedream 任务按模型选择 MAI 图片或视频兼容接口并等待结果 |
+| `mikoto` | 精确匹配 `api.mikoto.vip`，模型为 `seedream-5.5` 或其连字符后缀别名，保留 `seedream-5.5-office` 原路由 | 原样发送 NewAPI 选择的模型名，按 2K 固定比例或自定义像素异步生图 |
 | `doudou` | 精确匹配 `dou.7887.mom`，模型为 `seedream-5.5` | 提交图片请求并处理异步结果 |
 | `transparent` | 其他上游 | 保持现有 Gemini/OpenAI 透明转发 |
+
+Seedream 5.5 Office 使用同一个 `POST /v1/images/generations` 入口，按渠道与请求模型分流。
+固定比例预设向 MAI 发送 `seedream-5.5-office`、`size=1K/2K/3K` 和 `aspect_ratio`。
+手填宽高使用 `seedream-5.5-office-size` 和 `size=宽x高`。NewAPI 可将它和普通版 `seedream-5.5` 映射到同一个 Mikoto 模型，也可分别映射。详见 [渠道配置](docs/mai-token-seedream55.md#office-接口请求)。
 
 使用 MAI Seedream 兼容接口的调用方通过 `POST /v1/images/generations` 传入
 `size`、`aspect_ratio` 和 `image` 数组等字段。内部固定使用 `/v1/videos` 兼容图片任务接口，
@@ -129,7 +134,7 @@ export MALLOC_CONF="background_thread:true,dirty_decay_ms:100,muzzy_decay_ms:100
   MaiToken NB3 自带 8K 透明图的组合拦截。要保留该渠道的普通 8K，请将其主机留在此全量禁用名单之外。详见 [NB3 渠道重试](docs/mai-token-nb3.md#new-api-渠道重试)。
   对接 New API 时，将重试次数设为至少 `1`，并将 `503` 保留在重试状态码范围内。要让首次重试切到可生成 8K 的渠道，将可用渠道配置在同一模型和分组的下一档优先级。
 - `UPSTREAM_TIMEOUT_MS`
-  上游请求总超时，默认 `600000`。MAI 和 DouDou Seedream 5.5 的请求体读取、任务提交与轮询共享此预算
+  上游请求总超时，默认 `600000`。MAI、Mikoto 和 DouDou Seedream 5.5 的请求体读取、任务提交与轮询共享此预算
 - `UPSTREAM_CONNECT_TIMEOUT_MS`
   连接上游阶段超时；默认 `30000`
 - `UPSTREAM_INSECURE_SKIP_VERIFY`
@@ -320,7 +325,9 @@ DouDou 和 AI666 的固定比例 2K 图片在所有 `IMAGE_HOST_MODE` 模式下�
   `seedream-5-pro-1K/2K`；缺失或其他 `size` 保持模型不变。
   `seedream-5.5` 固定改写为 `seedream-5.5-2K`，不依赖 `size`；已有上游模型名保持不变。
   参考图字段 `image`、`images`、`reference_images` 合并后统一发送为 `images`，
-  未传参考图时不添加该字段。本层默认及各渠道均最多接受 10 张参考图。
+  未传参考图时不添加该字段。本层默认最多接受 10 张参考图。
+- 上游 host 为 `api.mikoto.vip` 时，[Mikoto Seedream 5.5](docs/mai-token-seedream55.md#mikoto-普通版与自定义尺寸)
+  将 `size=2K` 和 `aspect_ratio` 按下方共享尺寸表转为像素，手填宽高按原尺寸提交。两种请求均支持最多 6 张参考图。
 - 上游 host 为 `us.ai666.live` 且模型以 `seedream-` 或 `doubao-seedream-` 开头时，
   以 JSON 发送到 `/v1/images/generations`，`response_format` 为 `url`。
   此规则优先于 `OPENAI_IMAGE_EDITS_UPSTREAM_DOMAINS` 和 `OPENAI_IMAGE_B64_JSON_UPSTREAM_DOMAINS`。
@@ -526,6 +533,28 @@ admin 日志的 `errorDetail` 会包含 `upstream_block_cache_hit:<reason>`。
     - create 成功后响应缺少 `requestId`
     - 轮询阶段连续传输失败后直接返回最后一次错误
     - task 终态失败、结果归一化失败、最终编码失败等 `502`
+
+- **Gemini 和 OpenAI 图片编辑请求中的参考图下载失败**
+
+  代理下载请求中的 HTTP(S) 参考图时，失败响应保留 HTTP `502`，
+  并设置 `error.source = proxy` 和 `error.stage = fetch_request_image`。
+  `error.message` 可以直接展示给用户，例如「第 2 张参考图不存在或链接已失效（HTTP 404），请重新上传图片后再试」。
+  Gemini 按 `inlineData` 中的图片顺序从 1 开始编号，包含标注为 `image/*` 的 Base64 图片，跳过标注为音频等其他类型的文件。
+  未标注类型的 HTTP(S) 链接按图片处理。重复链接只下载一次，报错指向首次出现的位置。
+  OpenAI 请求转为 `/v1/images/edits` 时，按 `image`、`images`、`reference_images` 的顺序合并数组，从 1 开始编号。
+
+  | `error.kind` | 原因 | 建议操作 |
+  | --- | --- | --- |
+  | `image_not_found` | 图床返回 404 或 410 | 重新上传图片 |
+  | `image_access_denied` | 图床返回 401 或 403 | 检查访问权限或重新上传 |
+  | `image_url_invalid` | 链接无效或目标地址受限 | 换用公网可访问的图片直链 |
+  | `image_too_large` | 图片超过 20 MiB | 压缩后重新上传 |
+  | `image_download_timeout` | 下载超时 | 稍后重试 |
+  | `image_rate_limited` | 图床限流 | 稍后重试 |
+  | `image_service_unavailable` | 图床暂时不可用 | 稍后重试 |
+  | `image_download_failed` | 其他下载错误 | 根据提示检查链接或重试 |
+
+  Mai Token NB3 高清放大保留原有的 `image_download_failed` 类型，具体原因和操作见 `error.message`。
 
 - **admin 日志会补充诊断字段**
   - `/admin/api/logs` 中每条日志现在会额外记录：

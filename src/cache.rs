@@ -16,7 +16,7 @@ use url::Url;
 use url::form_urlencoded;
 
 use crate::image_io::{
-    FetchedInlineData, REQUEST_PNG_WEBP_OPTIMIZATION_TIMEOUT,
+    FetchedInlineData, ImageFetchError, REQUEST_PNG_WEBP_OPTIMIZATION_TIMEOUT,
     fetch_image_as_inline_data_with_options, hostname_matches_domain_patterns,
     maybe_convert_large_png_to_lossless_webp_with_timeout,
 };
@@ -58,19 +58,6 @@ impl Display for BackgroundFetchWaitTimeoutError {
 
 impl std::error::Error for BackgroundFetchWaitTimeoutError {}
 
-#[derive(Debug)]
-pub(crate) struct ImageFetchStatusError {
-    pub(crate) status: StatusCode,
-}
-
-impl Display for ImageFetchStatusError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "image fetch failed with status {}", self.status)
-    }
-}
-
-impl std::error::Error for ImageFetchStatusError {}
-
 #[derive(Clone)]
 pub struct InlineDataUrlFetchService {
     client: reqwest::Client,
@@ -89,9 +76,16 @@ pub struct InlineDataUrlFetchService {
 
 struct FetchTask {
     notify: Notify,
-    result: Mutex<Option<Result<CachedInlineData, String>>>,
+    result: Mutex<Option<Result<CachedInlineData, Arc<anyhow::Error>>>>,
     waiter_count: AtomicUsize,
     abort_handle: StdMutex<Option<tokio::task::AbortHandle>>,
+}
+
+// 合并下载的多个等待者共享原始错误，保留网络错误的类型和原因链。
+pub(crate) fn fetch_error_cause(error: &anyhow::Error) -> &anyhow::Error {
+    error
+        .downcast_ref::<Arc<anyhow::Error>>()
+        .map_or(error, Arc::as_ref)
 }
 
 #[derive(Clone)]
@@ -273,13 +267,10 @@ impl InlineDataUrlFetchService {
                 .map(|fetched| CachedInlineData {
                     mime_type: Arc::from(fetched.mime_type.as_str()),
                     bytes: fetched.bytes,
-                });
-            let published = result
-                .as_ref()
-                .map(Clone::clone)
-                .map_err(|err| err.to_string());
+                })
+                .map_err(Arc::new);
             let mut guard = task_for_spawn.result.lock().await;
-            *guard = Some(published);
+            *guard = Some(result.clone());
             drop(guard);
             task_for_spawn.notify.notify_waiters();
             service.inflight.lock().await.remove(&url);
@@ -397,7 +388,7 @@ impl InlineDataUrlFetchService {
                 bytes: hit.bytes.clone(),
                 from_cache: false,
             })),
-            Some(Err(message)) => Err(anyhow!(message.clone())),
+            Some(Err(error)) => Err(anyhow!(Arc::clone(error))),
             None => Ok(None),
         }
     }
@@ -484,7 +475,7 @@ where
     } else {
         tokio::time::timeout(total_timeout, pipeline)
             .await
-            .map_err(|_| anyhow!("inlineData 图片抓取超时"))?
+            .map_err(|_| ImageFetchError::Timeout)?
     }
 }
 
@@ -551,13 +542,9 @@ fn maybe_wrap_external_proxy_url(raw_url: &str, patterns: &[String]) -> Result<S
 }
 
 fn should_retry_fetch_error(err: &anyhow::Error) -> bool {
-    if err.to_string() == "inlineData 图片抓取超时" {
-        return false;
-    }
-
-    if let Some(status_err) = err.downcast_ref::<ImageFetchStatusError>() {
+    if let Some(ImageFetchError::Status(status)) = err.downcast_ref::<ImageFetchError>() {
         return matches!(
-            status_err.status,
+            *status,
             StatusCode::REQUEST_TIMEOUT
                 | StatusCode::TOO_EARLY
                 | StatusCode::TOO_MANY_REQUESTS

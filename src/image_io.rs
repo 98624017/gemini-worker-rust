@@ -17,7 +17,6 @@ use reqwest::header::CONTENT_TYPE;
 use url::Url;
 
 use crate::blob_runtime::{BlobHandle, BlobRuntime};
-use crate::cache::ImageFetchStatusError;
 
 pub const DEFAULT_MAX_IMAGE_BYTES: usize = 35 * 1024 * 1024;
 pub const REQUEST_MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
@@ -78,11 +77,48 @@ pub struct FetchedBlob {
     pub blob: BlobHandle,
 }
 
-pub fn enforce_max_size(actual: usize, limit: usize) -> Result<()> {
-    if actual > limit {
-        return Err(anyhow!("image too large: {} > {}", actual, limit));
+#[derive(Clone, Debug)]
+pub(crate) enum ImageFetchError {
+    Status(reqwest::StatusCode),
+    InvalidUrl,
+    TooLarge { actual: u64, limit: usize },
+    Timeout,
+    Other,
+}
+
+impl ImageFetchError {
+    pub(crate) fn from_error(error: &anyhow::Error) -> Self {
+        if let Some(cause) = error.downcast_ref::<Self>() {
+            cause.clone()
+        } else if error.is::<url::ParseError>() {
+            Self::InvalidUrl
+        } else if error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.is_timeout())
+        {
+            Self::Timeout
+        } else {
+            Self::Other
+        }
     }
-    Ok(())
+}
+
+impl std::fmt::Display for ImageFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status(status) => write!(f, "image fetch failed with status {status}"),
+            Self::InvalidUrl => f.write_str("invalid image url"),
+            Self::TooLarge { actual, limit } => write!(f, "image too large: {actual} > {limit}"),
+            Self::Timeout => f.write_str("inlineData 图片抓取超时"),
+            Self::Other => f.write_str("image download failed"),
+        }
+    }
+}
+
+impl std::error::Error for ImageFetchError {}
+
+pub fn enforce_max_size(actual: usize, limit: usize) -> Result<()> {
+    enforce_max_size_u64(actual as u64, limit)
 }
 
 pub async fn fetch_image_as_inline_data(
@@ -103,21 +139,15 @@ pub async fn fetch_image_as_inline_data_with_options(
     if !matches!(parsed.scheme(), "http" | "https")
         || parsed.host_str().unwrap_or_default().is_empty()
     {
-        return Err(anyhow!("invalid image url"));
+        return Err(ImageFetchError::InvalidUrl.into());
     }
     if !allow_private_networks && is_forbidden_fetch_target(&parsed) {
-        return Err(anyhow!(
-            "forbidden target: {}",
-            parsed.host_str().unwrap_or_default()
-        ));
+        return Err(ImageFetchError::InvalidUrl.into());
     }
 
     let response = client.get(parsed).send().await?;
     if !response.status().is_success() {
-        return Err(ImageFetchStatusError {
-            status: response.status(),
-        }
-        .into());
+        return Err(ImageFetchError::Status(response.status()).into());
     }
     if let Some(content_length) = response.content_length() {
         enforce_max_size_u64(content_length, max_image_bytes)?;
@@ -571,7 +601,7 @@ fn guess_image_mime_type_from_url(raw_url: &str) -> String {
 
 fn enforce_max_size_u64(actual: u64, limit: usize) -> Result<()> {
     if actual > limit as u64 {
-        return Err(anyhow!("image too large: {} > {}", actual, limit));
+        return Err(ImageFetchError::TooLarge { actual, limit }.into());
     }
     Ok(())
 }

@@ -10,6 +10,7 @@ pub mod image_io;
 pub mod mai_token;
 mod mai_token_nb3;
 mod midjourney;
+mod mikoto;
 pub mod openai_image;
 pub mod provider;
 pub mod request_encode;

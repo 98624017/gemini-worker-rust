@@ -257,8 +257,9 @@ async fn upload(state: &AppState, bytes: Bytes, mime: &str) -> Result<String> {
 }
 
 pub(in super::super) fn transfer_detail(error: &anyhow::Error, summary: &str) -> String {
-    if let Some(error) = error.downcast_ref::<crate::cache::ImageFetchStatusError>() {
-        format!("{summary}: HTTP {}", error.status)
+    let error = crate::cache::fetch_error_cause(error);
+    if let Some(crate::image_io::ImageFetchError::Status(status)) = error.downcast_ref() {
+        format!("{summary}: HTTP {status}")
     } else if let Some(error) = error.downcast_ref::<crate::upload::BucketPutStatusError>() {
         format!("{summary}: HTTP {}", error.status)
     } else if let Some(error) = error.downcast_ref::<reqwest::Error>() {

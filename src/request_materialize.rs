@@ -13,24 +13,31 @@ use crate::image_io::{
     FetchedBlob, REQUEST_MAX_IMAGE_BYTES, REQUEST_PNG_WEBP_OPTIMIZATION_TIMEOUT,
     fetch_image_as_inline_data_with_options, maybe_convert_large_png_to_lossless_webp_with_timeout,
 };
-use crate::request_scan::scan_request_image_urls;
+use crate::request_scan::scan_numbered_urls;
 
 const MAX_CONCURRENT_REQUEST_IMAGE_FETCHES: usize = 4;
 type CacheObserver = Arc<dyn Fn(&str, bool) + Send + Sync>;
 
 #[derive(Debug)]
-pub(crate) struct RequestImageFetchError(String);
+pub(crate) struct RequestImageFetchError {
+    pub image_number: Option<usize>,
+    detail: String,
+}
 
-impl fmt::Display for RequestImageFetchError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+impl RequestImageFetchError {
+    pub(crate) fn attach(error: anyhow::Error, image_number: Option<usize>) -> anyhow::Error {
+        let detail = error.to_string();
+        error.context(Self {
+            image_number,
+            detail,
+        })
     }
 }
 
-// 缓存合并下载时可能只保留错误文本，标记下载阶段并保留原错误链。
-fn mark_fetch_error(error: anyhow::Error) -> anyhow::Error {
-    let context = RequestImageFetchError(error.to_string());
-    error.context(context)
+impl fmt::Display for RequestImageFetchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.detail)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -85,12 +92,12 @@ pub async fn materialize_request_images_with_services(
     runtime: &BlobRuntime,
     services: &RequestMaterializeServices,
 ) -> Result<MaterializedRequestImages> {
-    let refs = scan_request_image_urls(&request)?;
+    let refs = scan_numbered_urls(&request)?;
     let mut unique_urls = Vec::new();
     let mut seen_urls = HashSet::new();
-    for image_ref in &refs {
+    for (number, image_ref) in &refs {
         if seen_urls.insert(image_ref.url.clone()) {
-            unique_urls.push(image_ref.url.clone());
+            unique_urls.push((*number, image_ref.url.clone()));
         }
     }
 
@@ -99,7 +106,7 @@ pub async fn materialize_request_images_with_services(
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUEST_IMAGE_FETCHES.max(1)));
     let mut fetches = JoinSet::new();
 
-    for url in unique_urls {
+    for (image_number, url) in unique_urls {
         let runtime = runtime.clone();
         let services = services.clone();
         let semaphore = Arc::clone(&semaphore);
@@ -108,7 +115,7 @@ pub async fn materialize_request_images_with_services(
                 .acquire_owned()
                 .await
                 .map_err(|err| anyhow!("request materialize semaphore closed: {err}"))?;
-            fetch_request_image(url, &runtime, &services).await
+            fetch_request_image(url, image_number, &runtime, &services).await
         });
     }
 
@@ -124,7 +131,7 @@ pub async fn materialize_request_images_with_services(
     }
 
     let mut replacements = Vec::with_capacity(refs.len());
-    for image_ref in refs {
+    for (_, image_ref) in refs {
         let fetched = fetched_by_url
             .get(&image_ref.url)
             .ok_or_else(|| anyhow!("missing fetched blob for {}", image_ref.url))?;
@@ -145,9 +152,11 @@ pub async fn materialize_request_images_with_services(
 
 async fn fetch_request_image(
     url: String,
+    image_number: Option<usize>,
     runtime: &BlobRuntime,
     services: &RequestMaterializeServices,
 ) -> Result<(String, FetchedBlob, RequestImageWorkDurations)> {
+    let mark_fetch_error = |error| RequestImageFetchError::attach(error, image_number);
     let fetched = if let Some(fetch_service) = &services.fetch_service {
         let fetch_started = std::time::Instant::now();
         let fetched = fetch_service.fetch(&url).await.map_err(mark_fetch_error)?;

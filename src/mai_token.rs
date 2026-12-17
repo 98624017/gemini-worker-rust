@@ -726,15 +726,19 @@ mod office_tests {
 
     #[test]
     fn rewrites_tier_plus_aspect_ratio_and_rejects_conflicts() {
-        let ok = build_office_request_body(&json!({
-            "model": "seedream-5.5-office",
-            "prompt": "coffee cup",
-            "size": "3K",
-            "aspect_ratio": "16:9"
-        }))
-        .unwrap();
-        assert_eq!(ok["size"], "16:9");
-        assert_eq!(ok["resolution"], "3K");
+        for tier in ["1K", "1.5K", "2K", "3K"] {
+            for ratio in OFFICE_ALLOWED_RATIOS {
+                let ok = build_office_request_body(&json!({
+                    "model": "seedream-5.5-office",
+                    "prompt": "coffee cup",
+                    "size": tier,
+                    "aspect_ratio": ratio
+                }))
+                .unwrap();
+                assert_eq!(ok["size"], ratio);
+                assert_eq!(ok["resolution"], tier);
+            }
+        }
 
         // 冲突：像素属于 3K 却声明 resolution=2K
         assert!(
