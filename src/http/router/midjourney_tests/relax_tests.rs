@@ -199,7 +199,7 @@ async fn invalid_relax_input_is_rejected_before_task_creation() {
         ("size", json!("1024x1024")),
         ("size", json!("15:1")),
         ("quality", json!("4K")),
-        ("style", json!("9")),
+        ("style", json!("9 --fast")),
         ("stream", json!(false)),
     ] {
         let mut request = json!({"model": "mj_relax_imagine", "prompt": "中文狐狸 --v 8.1"});

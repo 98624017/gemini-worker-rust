@@ -325,15 +325,11 @@ async fn invalid_fields_are_rejected_before_creating_a_task() {
     }
     for value in [
         json!(""),
-        json!("9"),
-        json!("v9"),
-        json!("v 9"),
-        json!("9.0"),
-        json!("v9.1"),
-        json!("vivid"),
-        json!("natural"),
-        json!("8.0"),
-        json!("niji-6"),
+        json!("v"),
+        json!("niji-"),
+        json!("--turbo"),
+        json!("v 9.1 --turbo"),
+        json!("niji 8 --hd"),
         json!(8.2),
     ] {
         let mut body = valid.clone();
@@ -444,6 +440,22 @@ async fn size_quality_style_and_default_version_rewrite_prompt() {
                 "n": null
             }),
             json!({"mode": "RELAX", "prompt": "兼容空n --v 8.2 --relax"}),
+        ),
+        (
+            json!({
+                "model": "mj_fast_imagine",
+                "prompt": "中文狐狸 --version 8.1 --niji 7",
+                "style": "v 9.1"
+            }),
+            json!({"mode": "FAST", "prompt": "中文狐狸 --v 9.1 --fast"}),
+        ),
+        (
+            json!({
+                "model": "mj_relax_imagine",
+                "prompt": "少女站立 --v 8.2",
+                "style": "NiJi-8"
+            }),
+            json!({"mode": "RELAX", "prompt": "少女站立 --niji 8 --relax"}),
         ),
     ];
     let mut replies = Vec::new();

@@ -20,7 +20,9 @@ curl --fail-with-body --silent --show-error \
 
 仅在上游 host 精确为 `magic666.top`，且 `model` 精确为 `mj_relax_imagine` 时采用此适配。配置地址可带 `/v1` 或尾斜杠，代理从 origin 构造固定路径。其他 host、Magic 其他模型和既有 FAST 请求保持现有分发。
 
-`prompt` 必须是非空字符串；未指定版本（`style` 或 `prompt` 中独立 `--v` / `--version` / `--niji`）时默认自动追加 `--v 8.2`。支持可选顶层 `size`（正整数比例 `W:H`，如 `"3:2"`，覆盖 `prompt` 中原有 `--ar` / `--aspect`；`sd`/`1K` 上限 `14:1`，`hd`/`2K` 上限 `4:1`）、`quality`（`"sd"`/`"1K"` → `--sd`、`"hd"`/`"2K"` → `--hd`，大小写兼容，建议 UI 显示为「标准」/「高清」，覆盖 `prompt` 中原有 `--sd` / `--hd`）和 `style`（`"8.2"`、`"8.1"`、`"niji-7"`，覆盖 `prompt` 中原有 `--v`/`--version`/`--niji`；V9 系列返回 `400`）。`n` 接受并直接丢弃，不透传给 Magic。`response_format` 可省略，默认 `url`，兼容大小写；`b64_json`、`null`、`stream`、`base64Array` 会在提交前返回 `400`。省略图片字段或传空数组表示文生图，不发送 `base64Array`；`image` / `images` / `reference_images` 合并后支持一至十张 HTTP(S) URL，保留顺序和重复项，处理规则与 FAST 共用，见 [参考图调用说明](magic-reference-openai.md)。超过十张或任一项非法会在下载前返回 `400`；经 `new-api` 非透传转发时建议仅使用 `image` / `images`。
+`prompt` 必须是非空字符串。支持可选顶层 `size`（正整数比例 `W:H`，如 `"3:2"`，覆盖 `prompt` 中原有 `--ar` / `--aspect`；`sd`/`1K` 上限 `14:1`，`hd`/`2K` 上限 `4:1`）和 `quality`（`"sd"`/`"1K"` → `--sd`、`"hd"`/`"2K"` → `--hd`，大小写兼容，建议 UI 显示为「标准」/「高清」，覆盖 `prompt` 中原有 `--sd` / `--hd`）。`n` 接受并直接丢弃，不透传给 Magic。`response_format` 可省略，默认 `url`，兼容大小写；`b64_json`、`null`、`stream`、`base64Array` 会在提交前返回 `400`。省略图片字段或传空数组表示文生图，不发送 `base64Array`；`image` / `images` / `reference_images` 合并后支持一至十张 HTTP(S) URL，保留顺序和重复项，处理规则与 FAST 共用，见 [参考图调用说明](magic-reference-openai.md)。超过十张或任一项非法会在下载前返回 `400`；经 `new-api` 非透传转发时建议仅使用 `image` / `images`。
+
+可选的 `style` 是单个版本字符串。`"v 9.1"` 改写为 `--v 9.1`，`"niji-8"` 改写为 `--niji 8`。传入时覆盖 `prompt` 中独立的 `--v`、`--version` 和 `--niji` 及其值。两处都未指定版本时，代理补 `--v 8.2`。版本可用性由 Magic 判断。空字符串、`null`、非字符串值或夹带额外参数的 `style` 会在提交前返回 `400`。
 
 Niji 7 使用默认清晰度。传入 `sd` / `1K` 等同于使用模型默认值，选择高清会在提交前返回 `400`。清晰度字段及覆盖规则见 [FAST 请求说明](magic-fast-openai.md#请求)。
 

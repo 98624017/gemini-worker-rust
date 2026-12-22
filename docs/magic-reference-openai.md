@@ -46,7 +46,9 @@ curl https://proxy.example/v1/images/generations \
 
 MJ 下载绕过可能含 PNG→WebP 变体的共享请求图片缓存，以保证输入格式合同；它不会改写其他渠道的缓存。每个请求逐张准备图片，复用既有全局并发槽及 Blob Runtime 存储预算，再分块编码全部 Data URI，不在内存中构造多份完整 Base64 和 JSON。请求结束、失败或取消后回收临时资源。admin 逐项只保存图片 MIME、大小等摘要。
 
-结果默认返回全部候选单图 `data[].url`，没有候选列表时回退主图，主图可能为四宫格；不强制上传图床。`created` 使用 Unix 秒，`usage` 沿用兼容占位值 `input_tokens=1024`、`output_tokens=1024`、`total_tokens=2048`，并非 Magic 的真实用量或计费数据。支持可选顶层 `size`（正整数比例 `W:H`，自动改写为 `--ar W:H`；`sd`/`1K` 限 `14:1`，`hd`/`2K` 限 `4:1`）、`quality`（`"sd"`/`"1K"` → `--sd`、`"hd"`/`"2K"` → `--hd`）和 `style`（`"8.2"` / `"8.1"` / `"niji-7"`，V9 系列返回 `400`）；未指定版本时默认追加 `--v 8.2`。`n` 接受并直接丢弃，`stream`、`base64Array` 返回 400。
+结果默认返回全部候选单图 `data[].url`，没有候选列表时回退主图，主图可能为四宫格；不强制上传图床。`created` 使用 Unix 秒，`usage` 沿用兼容占位值 `input_tokens=1024`、`output_tokens=1024`、`total_tokens=2048`，并非 Magic 的真实用量或计费数据。支持可选顶层 `size`（正整数比例 `W:H`，自动改写为 `--ar W:H`；`sd`/`1K` 限 `14:1`，`hd`/`2K` 限 `4:1`）和 `quality`（`"sd"`/`"1K"` → `--sd`、`"hd"`/`"2K"` → `--hd`）。`n` 接受并直接丢弃，`stream`、`base64Array` 返回 400。
+
+可选的 `style` 是单个版本字符串，例如 `"8.2"` 或 `"niji-7"`。传入 `style` 时，代理用它覆盖 `prompt` 中的版本参数。两处都未指定版本时，代理补 `--v 8.2`。版本可用性由 Magic 判断。[版本改写和校验规则](magic-fast-openai.md#请求)
 
 Niji 7 使用默认清晰度。`sd` / `1K` 等同于使用模型默认值，选择高清会在参考图下载和任务提交前返回 `400`。
 

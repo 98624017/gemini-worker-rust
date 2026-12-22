@@ -29,21 +29,9 @@ impl Resolution {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ModelVersion {
-    V82,
-    V81,
-    Niji7,
-}
-
-impl ModelVersion {
-    fn flag(self) -> &'static str {
-        match self {
-            Self::V82 => "--v 8.2",
-            Self::V81 => "--v 8.1",
-            Self::Niji7 => "--niji 7",
-        }
-    }
+struct ModelVersion {
+    prompt_argument: String,
+    is_niji_7: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -362,24 +350,31 @@ fn parse_resolution(value: &Value) -> Result<Resolution, Error> {
 }
 
 fn parse_version(value: &Value) -> Result<ModelVersion, Error> {
-    let raw = value
-        .as_str()
-        .map(str::trim)
-        .ok_or_else(|| invalid_request("style 只支持 8.2、8.1 或 niji-7"))?;
-    let compact: String = raw
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .collect();
-    match compact.as_str() {
-        "8.2" | "v8.2" => Ok(ModelVersion::V82),
-        "8.1" | "v8.1" => Ok(ModelVersion::V81),
-        "niji-7" | "niji7" => Ok(ModelVersion::Niji7),
-        s if s == "9" || s == "v9" || s.starts_with("9.") || s.starts_with("v9.") => Err(
-            invalid_request("style 暂不支持 V9 系列，请使用 8.2、8.1 或 niji-7"),
-        ),
-        _ => Err(invalid_request("style 只支持 8.2、8.1 或 niji-7")),
+    let invalid_style = || invalid_request("style 必须是单个版本字符串，例如 8.2、v 9.1 或 niji-8");
+    let raw = value.as_str().ok_or_else(invalid_style)?.trim();
+    let (flag, version) = if let Some((prefix, suffix)) = raw.split_at_checked("niji".len())
+        && prefix.eq_ignore_ascii_case("niji")
+    {
+        let suffix = suffix.trim_start();
+        ("--niji", suffix.strip_prefix('-').unwrap_or(suffix))
+    } else {
+        let suffix = raw.strip_prefix(['v', 'V']).filter(|suffix| {
+            suffix.is_empty()
+                || suffix.starts_with(|ch: char| ch.is_ascii_digit() || ch.is_whitespace())
+        });
+        ("--v", suffix.unwrap_or(raw))
+    };
+    let version = version.trim_start();
+    if version.is_empty()
+        || version.starts_with('-')
+        || version.contains(|ch: char| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(invalid_style());
     }
+    Ok(ModelVersion {
+        prompt_argument: format!("{flag} {version}"),
+        is_niji_7: flag == "--niji" && version == "7",
+    })
 }
 
 fn validate_aspect_ratio_limit(
@@ -469,7 +464,9 @@ fn normalize_prompt(
         normalized.push_str(piece);
     }
 
-    let uses_niji_7 = version.map_or(prompt_uses_niji_7, |version| version == ModelVersion::Niji7);
+    let uses_niji_7 = version
+        .as_ref()
+        .map_or(prompt_uses_niji_7, |version| version.is_niji_7);
     if uses_niji_7
         && (resolution == Some(Resolution::Hd)
             || normalized.split_whitespace().any(|token| token == "--hd"))
@@ -493,7 +490,7 @@ fn normalize_prompt(
         append(&format!("--ar {w}:{h}"));
     }
     if let Some(version) = version {
-        append(version.flag());
+        append(&version.prompt_argument);
     } else if !has_version {
         append(&format!("--v {DEFAULT_VERSION}"));
     }
