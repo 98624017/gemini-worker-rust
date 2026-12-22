@@ -1,6 +1,6 @@
 use super::{
     AdminLogEntry, ForwardRequestFailure, Response, StatusCode, gemini_proxy_error_response,
-    mai_token_nb3_images,
+    sync_images,
 };
 use crate::cache::BackgroundFetchWaitTimeoutError;
 use crate::image_io::ImageFetchError;
@@ -39,9 +39,7 @@ pub(super) fn response(
     };
     let detail = match (background, &cause) {
         (Some(timeout), _) => timeout.to_string(),
-        (_, ImageFetchError::Other) => {
-            mai_token_nb3_images::transfer_detail(error, "image download failed")
-        }
+        (_, ImageFetchError::Other) => sync_images::transfer_detail(error, "image download failed"),
         _ => cause.to_string(),
     };
     let (message, detail) = match fetch.image_number {

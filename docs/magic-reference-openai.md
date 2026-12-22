@@ -22,7 +22,7 @@ curl https://proxy.example/v1/images/generations \
   }'
 ```
 
-使用 `mj_relax_imagine` 即走 RELAX 提交路径和模式。中文与版本等 prompt 参数原样保留；模型决定最终的 `--fast` 或 `--relax` 参数。
+使用 `mj_relax_imagine` 即走 RELAX 提交路径和模式。中文正文保留；未指定 `--v` / `--version` / `--niji` 时默认补 `--v 8.2`，模型决定最终的 `--fast` 或 `--relax` 参数。
 
 双图请求体（沿用上例的 URL 和请求头）：
 
@@ -46,6 +46,8 @@ curl https://proxy.example/v1/images/generations \
 
 MJ 下载绕过可能含 PNG→WebP 变体的共享请求图片缓存，以保证输入格式合同；它不会改写其他渠道的缓存。每个请求逐张准备图片，复用既有全局并发槽及 Blob Runtime 存储预算，再分块编码全部 Data URI，不在内存中构造多份完整 Base64 和 JSON。请求结束、失败或取消后回收临时资源。admin 逐项只保存图片 MIME、大小等摘要。
 
-结果默认返回全部候选单图 `data[].url`，没有候选列表时回退主图，主图可能为四宫格；不强制上传图床。`created` 使用 Unix 秒，`usage` 沿用兼容占位值 `input_tokens=1024`、`output_tokens=1024`、`total_tokens=2048`，并非 Magic 的真实用量或计费数据。本适配不宣称全面兼容 OpenAI 生图参数：`n`、`size`、`quality`、`stream` 返回 400，生成控制继续使用 prompt 中的 MJ 参数。
+结果默认返回全部候选单图 `data[].url`，没有候选列表时回退主图，主图可能为四宫格；不强制上传图床。`created` 使用 Unix 秒，`usage` 沿用兼容占位值 `input_tokens=1024`、`output_tokens=1024`、`total_tokens=2048`，并非 Magic 的真实用量或计费数据。支持可选顶层 `size`（正整数比例 `W:H`，自动改写为 `--ar W:H`；`sd`/`1K` 限 `14:1`，`hd`/`2K` 限 `4:1`）、`quality`（`"sd"`/`"1K"` → `--sd`、`"hd"`/`"2K"` → `--hd`）和 `style`（`"8.2"` / `"8.1"` / `"niji-7"`，V9 系列返回 `400`）；未指定版本时默认追加 `--v 8.2`。`n` 接受并直接丢弃，`stream`、`base64Array` 返回 400。
+
+Niji 7 使用默认清晰度。`sd` / `1K` 等同于使用模型默认值，选择高清会在参考图下载和任务提交前返回 `400`。
 
 新增 OpenAI 链路的真实 Magic 计费验收状态见 [多参考图验收记录](validation/2026-10-22-magic-multiple-references-openai.md)。本地模拟成功、既有双 URL 任务和原生单图成功，均不能替代两项 Base64 Data URI 的真实双图任务验收。

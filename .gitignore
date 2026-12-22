@@ -1,4 +1,5 @@
 /target
+/output/
 !/tests/fixtures/*.json
 .codex
 benchmark-output/

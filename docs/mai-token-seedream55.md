@@ -121,7 +121,15 @@ NewAPI 按下表选取对应的 `baseUrl|apiKey` 渠道。MAI 保留客户端模
 
 提示词去除首尾空白后为 1 至 5000 字符。文生图可省略 `image`，图生图支持最多 6 个 HTTP(S) URL。每次只生成一张，使用 URL 返回格式，不支持流式输出。
 
-代理调用 `POST /v1/images/generations/async`，以原密钥向同一主机的 `GET /v1/images/tasks/{task_id}` 查询。`processing` 继续等待，`completed` 读取 `result.data[0].url` 或 `image_url`，`failed` 返回任务错误。代理按现有图片 URL 配置返回 `data[0].url`。诊断阶段前缀为 `mikoto_`。超时后可用错误中的 `upstream_task_id` 查询已有任务，避免重复计费。
+代理调用 `POST /v1/images/generations/async`，以原密钥向同一主机的 `GET /v1/images/tasks/{task_id}` 查询。`processing` 继续等待，`completed` 读取 `result.data[0].url` 或 `image_url`，`failed` 返回任务错误。
+
+### Mikoto 成品尺寸和转存
+
+在 NewAPI 将 `seedream-5.5-office-size` 映射为 `seedream-5.5`，并关闭请求体透传。代理对上游模型名精确为 `seedream-5.5` 且提供了 `size` 的请求校准成品尺寸。手填宽高直接作为目标，2K 预设使用提交时换算的宽高。
+
+提交前检查[转存桶配置](../README.md#转存桶)，配置不全时返回 503。任务完成后仅从 `https://oss.mikoto.vip` 下载原图，不带渠道密钥，不跟随重定向。代理按目标比例居中裁切，再用 Lanczos3 缩放至目标宽高。原图已经是目标尺寸的 PNG 时保留原始字节。成品统一上传至配置的 R2 或 OSS，按桶的代理设置返回 `data[0].url`。放大可对齐像素尺寸，细节仍受上游原图限制。
+
+下载、缩放和上传共用请求的总超时预算。交付失败返回 502，超时返回 504，诊断阶段以 `mikoto_` 开头。已获得的任务 ID 保留在 `error.upstream_task_id`，可查询原任务，代理不会重复提交。映射至 `seedream-5.5-b` 等带后缀的模型继续按上游链接返回。
 
 ## 提交、查询与超时
 

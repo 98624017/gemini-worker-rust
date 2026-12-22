@@ -169,7 +169,10 @@ async fn admin_upstream_logs_bound_long_prompts_without_truncating_submission() 
     assert!(logged.len() <= admin::ADMIN_MAX_BODY_BYTES_PER_ENTRY + "\n...[truncated]".len());
     assert!(logged.ends_with("\n...[truncated]"));
     let requests = harness.mock.requests.lock().await;
-    assert_eq!(requests[0].body["prompt"], format!("{prompt} --fast"));
+    assert_eq!(
+        requests[0].body["prompt"],
+        format!("{prompt} --v 8.2 --fast")
+    );
 }
 
 #[tokio::test]

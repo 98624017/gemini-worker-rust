@@ -89,6 +89,10 @@ pub(crate) fn is_mikoto_base_url(raw: &str) -> bool {
     parse_host(raw).as_deref() == Some("api.mikoto.vip")
 }
 
+pub(crate) fn is_youzan_base_url(raw: &str) -> bool {
+    parse_host(raw).as_deref() == Some("api.youzan666.vip")
+}
+
 fn parse_host(raw: &str) -> Option<String> {
     Url::parse(raw)
         .ok()

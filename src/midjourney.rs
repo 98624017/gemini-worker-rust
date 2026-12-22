@@ -3,6 +3,48 @@ use serde_json::{Value, json};
 use url::Url;
 
 const IMAGE_ALIASES: [&str; 3] = ["image", "images", "reference_images"];
+const DEFAULT_VERSION: &str = "8.2";
+const MAX_SD_RATIO: u128 = 14;
+const MAX_HD_RATIO: u128 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Resolution {
+    Sd,
+    Hd,
+}
+
+impl Resolution {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Sd => "--sd",
+            Self::Hd => "--hd",
+        }
+    }
+
+    fn max_ratio(self) -> u128 {
+        match self {
+            Self::Sd => MAX_SD_RATIO,
+            Self::Hd => MAX_HD_RATIO,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelVersion {
+    V82,
+    V81,
+    Niji7,
+}
+
+impl ModelVersion {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::V82 => "--v 8.2",
+            Self::V81 => "--v 8.1",
+            Self::Niji7 => "--niji 7",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Mode {
@@ -188,13 +230,16 @@ pub(crate) fn prepare_request(
     {
         return Err(invalid_request("response_format 只支持 url，请调整后再试"));
     }
-    for field in ["n", "size", "quality", "stream", "base64Array"] {
+    for field in ["stream", "base64Array"] {
         if object.contains_key(field) {
             return Err(invalid_request(format!(
-                "Magic 生图不支持下游 {field} 字段；参考图请使用 HTTP(S) URL 数组，生成参数请通过 prompt 设置"
+                "Magic 生图不支持下游 {field} 字段；参考图请使用 HTTP(S) URL 数组，生成参数请通过 size、quality、style 或 prompt 设置"
             )));
         }
     }
+    let aspect_ratio = object.get("size").map(parse_aspect_ratio).transpose()?;
+    let resolution = object.get("quality").map(parse_resolution).transpose()?;
+    let version = object.get("style").map(parse_version).transpose()?;
 
     let body = crate::openai_image::normalize_request_body(body, false)
         .map_err(|error| invalid_request(error.to_string()))?;
@@ -213,9 +258,10 @@ pub(crate) fn prepare_request(
         .map(str::to_string)
         .collect();
     let prompt = body.get("prompt").and_then(Value::as_str).unwrap();
+    let prompt = normalize_prompt(prompt, mode, aspect_ratio, resolution, version)?;
     Ok(PreparedRequest {
         mode,
-        payload: json!({"mode": mode.as_str(), "prompt": normalize_prompt(prompt, mode)}),
+        payload: json!({"mode": mode.as_str(), "prompt": prompt}),
         reference_urls,
     })
 }
@@ -277,21 +323,185 @@ fn invalid_request(message: impl Into<String>) -> Error {
     )
 }
 
-fn normalize_prompt(prompt: &str, mode: Mode) -> String {
-    let flag = mode.flag();
-    let mut normalized = String::with_capacity(prompt.len() + flag.len() + 1);
+fn parse_aspect_ratio_str(raw: &str) -> Option<(u64, u64)> {
+    let raw = raw.trim();
+    let (w, h) = raw.split_once(':')?;
+    if w.is_empty()
+        || h.is_empty()
+        || !w.bytes().all(|b| b.is_ascii_digit())
+        || !h.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let w = w.parse::<u64>().ok()?;
+    let h = h.parse::<u64>().ok()?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn parse_aspect_ratio(value: &Value) -> Result<(u64, u64), Error> {
+    value
+        .as_str()
+        .and_then(parse_aspect_ratio_str)
+        .ok_or_else(|| invalid_request("size 必须是正整数宽高比，例如 1:1、3:2 或 16:9"))
+}
+
+fn parse_resolution(value: &Value) -> Result<Resolution, Error> {
+    let raw = value
+        .as_str()
+        .map(str::trim)
+        .ok_or_else(|| invalid_request("quality 只支持 sd、hd（兼容 1K、2K），请调整后再试"))?;
+    if raw.eq_ignore_ascii_case("sd") || raw.eq_ignore_ascii_case("1K") {
+        Ok(Resolution::Sd)
+    } else if raw.eq_ignore_ascii_case("hd") || raw.eq_ignore_ascii_case("2K") {
+        Ok(Resolution::Hd)
+    } else {
+        Err(invalid_request(
+            "quality 只支持 sd、hd（兼容 1K、2K），请调整后再试",
+        ))
+    }
+}
+
+fn parse_version(value: &Value) -> Result<ModelVersion, Error> {
+    let raw = value
+        .as_str()
+        .map(str::trim)
+        .ok_or_else(|| invalid_request("style 只支持 8.2、8.1 或 niji-7"))?;
+    let compact: String = raw
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    match compact.as_str() {
+        "8.2" | "v8.2" => Ok(ModelVersion::V82),
+        "8.1" | "v8.1" => Ok(ModelVersion::V81),
+        "niji-7" | "niji7" => Ok(ModelVersion::Niji7),
+        s if s == "9" || s == "v9" || s.starts_with("9.") || s.starts_with("v9.") => Err(
+            invalid_request("style 暂不支持 V9 系列，请使用 8.2、8.1 或 niji-7"),
+        ),
+        _ => Err(invalid_request("style 只支持 8.2、8.1 或 niji-7")),
+    }
+}
+
+fn validate_aspect_ratio_limit(
+    (w, h): (u64, u64),
+    resolution: Option<Resolution>,
+) -> Result<(), Error> {
+    let effective = resolution.unwrap_or(Resolution::Sd);
+    let limit = effective.max_ratio();
+    let (w, h) = (u128::from(w), u128::from(h));
+    if w > h * limit || h > w * limit {
+        let message = match effective {
+            Resolution::Hd => "高清 (hd/2K) 模式下 size 比例不能超过 4:1 或 1:4",
+            Resolution::Sd => "size 比例不能超过 14:1 或 1:14",
+        };
+        return Err(invalid_request(message));
+    }
+    Ok(())
+}
+
+fn normalize_prompt(
+    prompt: &str,
+    mode: Mode,
+    aspect_ratio: Option<(u64, u64)>,
+    resolution: Option<Resolution>,
+    version: Option<ModelVersion>,
+) -> Result<String, Error> {
+    let mut normalized = String::with_capacity(prompt.len() + 40);
+    let mut has_version = false;
+    let mut prompt_uses_niji_7 = false;
+    let mut prompt_resolution = None;
+    let mut prompt_ratio = None;
+    let mut pending_value = None;
+
     for piece in prompt.split_inclusive(char::is_whitespace) {
         let token = piece.trim_end_matches(char::is_whitespace);
-        if !matches!(token, "--fast" | "--relax" | "--turbo") {
-            normalized.push_str(piece);
+        if let Some(flag) = pending_value {
+            let is_ratio = matches!(flag, "--ar" | "--aspect");
+            if token.is_empty() {
+                let keep = if is_ratio {
+                    aspect_ratio.is_none()
+                } else {
+                    version.is_none()
+                };
+                if keep {
+                    normalized.push_str(piece);
+                }
+                continue;
+            }
+            pending_value = None;
+            if !token.starts_with("--") {
+                if is_ratio {
+                    if aspect_ratio.is_none() {
+                        prompt_ratio = parse_aspect_ratio_str(token);
+                        normalized.push_str(piece);
+                    }
+                } else if version.is_none() {
+                    prompt_uses_niji_7 |= flag == "--niji" && token == "7";
+                    normalized.push_str(piece);
+                }
+                continue;
+            }
         }
+        if matches!(token, "--fast" | "--relax" | "--turbo") {
+            continue;
+        }
+        if matches!(token, "--ar" | "--aspect") {
+            pending_value = Some(token);
+            if aspect_ratio.is_some() {
+                continue;
+            }
+        } else if matches!(token, "--sd" | "--hd") {
+            prompt_resolution = Some(if token == "--hd" {
+                Resolution::Hd
+            } else {
+                Resolution::Sd
+            });
+            if resolution.is_some() {
+                continue;
+            }
+        } else if matches!(token, "--v" | "--version" | "--niji") {
+            pending_value = Some(token);
+            has_version = true;
+            if version.is_some() {
+                continue;
+            }
+        }
+        normalized.push_str(piece);
     }
-    let prompt = normalized.trim_end();
-    if prompt.is_empty() {
-        flag.to_string()
-    } else {
-        format!("{prompt} {flag}")
+
+    let uses_niji_7 = version.map_or(prompt_uses_niji_7, |version| version == ModelVersion::Niji7);
+    if uses_niji_7
+        && (resolution == Some(Resolution::Hd)
+            || normalized.split_whitespace().any(|token| token == "--hd"))
+    {
+        return Err(invalid_request(
+            "Niji 7 不支持高清 (hd/2K)，请使用默认清晰度",
+        ));
     }
+    if let Some(ratio) = aspect_ratio.or(prompt_ratio) {
+        validate_aspect_ratio_limit(ratio, resolution.or(prompt_resolution))?;
+    }
+
+    let mut result = normalized.trim_end().to_string();
+    let mut append = |flag: &str| {
+        if !result.is_empty() {
+            result.push(' ');
+        }
+        result.push_str(flag);
+    };
+    if let Some((w, h)) = aspect_ratio {
+        append(&format!("--ar {w}:{h}"));
+    }
+    if let Some(version) = version {
+        append(version.flag());
+    } else if !has_version {
+        append(&format!("--v {DEFAULT_VERSION}"));
+    }
+    if let Some(res) = resolution.filter(|_| !uses_niji_7) {
+        append(res.flag());
+    }
+    append(mode.flag());
+    Ok(result)
 }
 
 fn result_urls(body: &Value) -> Result<Vec<String>, Error> {

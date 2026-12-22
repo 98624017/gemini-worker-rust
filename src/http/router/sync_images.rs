@@ -3,16 +3,27 @@ use super::*;
 mod delivery;
 pub(super) use delivery::{InlineSource, parse_image_url, transfer_detail, verified_inline};
 
+pub(super) enum Protocol {
+    MaiTokenNb3(OutputMode),
+    YouzanNb3(OutputMode),
+    YouzanSeedream,
+}
+
 pub(super) async fn forward(
     state: &AppState,
     resolved: &ResolvedUpstream,
     body: Value,
-    output_mode: OutputMode,
+    protocol: Protocol,
     mut admin_entry: AdminLogEntry,
     block_cache_key: Option<&UpstreamBlockCacheKey>,
 ) -> Result<(Response, AdminLogEntry), ForwardRequestFailure> {
-    admin_entry.upstream_mode = "mai-token-nb3-images".into();
-    admin_entry.upstream_stage = "mai_token_nb3_submit".into();
+    let (mode, stage) = match protocol {
+        Protocol::MaiTokenNb3(_) => ("mai-token-nb3-images", "mai_token_nb3"),
+        Protocol::YouzanNb3(_) => ("youzan-nb3", "youzan_nb3"),
+        Protocol::YouzanSeedream => ("youzan-seedream", "youzan_seedream"),
+    };
+    admin_entry.upstream_mode = mode.into();
+    admin_entry.upstream_stage = format!("{stage}_submit");
     let transparent = body["background"] == "transparent";
     let url = build_upstream_url(&resolved.base_url, "/v1/images/generations", None)
         .map_err(|error| ForwardRequestFailure::new(error, admin_entry.clone()))?;
@@ -59,17 +70,17 @@ pub(super) async fn forward(
             )
         })?;
         drop(bytes);
-        admin_entry.upstream_stage = "mai_token_nb3_deliver".into();
+        admin_entry.upstream_stage = format!("{stage}_deliver");
         let response = delivery::build_response(
             state,
             &mut body,
-            output_mode,
+            protocol,
             transparent,
             &mut admin_entry.upload_ms,
         )
         .await
         .map_err(|error| ForwardRequestFailure::new(error, admin_entry.clone()))?;
-        admin_entry.upstream_stage = "mai_token_nb3_complete".into();
+        admin_entry.upstream_stage = format!("{stage}_complete");
         response
     };
     admin_entry.response_process_ms =
@@ -84,7 +95,12 @@ fn record_request(
     resolved: &ResolvedUpstream,
     config: &Config,
 ) {
-    if let Some(images) = body.get_mut("images").and_then(Value::as_array_mut) {
+    let field = if body.get("referenceUrls").is_some() {
+        "referenceUrls"
+    } else {
+        "images"
+    };
+    if let Some(images) = body.get_mut(field).and_then(Value::as_array_mut) {
         for image in images {
             if let Some(raw) = image.as_str() {
                 if raw.starts_with("data:") {

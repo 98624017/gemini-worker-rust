@@ -26,8 +26,9 @@ pub const REQUEST_PNG_WEBP_OPTIMIZATION_TIMEOUT: std::time::Duration =
 pub const PNG_COMPRESSION_THRESHOLD_BYTES: usize = 15 * 1024 * 1024;
 pub const DEFAULT_JPEG_QUALITY: u8 = 97;
 
-const MAX_RESIZE_SOURCE_EDGE: u32 = 8192;
-const MAX_RESIZE_TARGET_EDGE: u32 = 4096;
+const MAX_RESIZE_EDGE: u32 = 8192;
+// 允许长图单边达到 8192，保留原 4096 方图的输出像素预算。
+const MAX_RESIZE_TARGET_PIXELS: u32 = 4096 * 4096;
 const MAX_RESIZE_DECODE_BYTES: u64 = 128 * 1024 * 1024;
 const NB3_MAX_INPUT_PIXELS: u64 = 67_108_864;
 
@@ -259,12 +260,17 @@ pub fn hostname_matches_domain_patterns(hostname: &str, patterns: &[String]) -> 
 }
 
 pub fn is_forbidden_fetch_target(url: &Url) -> bool {
-    let hostname = url.host_str().unwrap_or_default().trim();
+    let hostname = url.host_str().unwrap_or_default().trim_end_matches('.');
     if hostname.eq_ignore_ascii_case("localhost") {
         return true;
     }
 
-    match hostname.parse::<IpAddr>() {
+    // URL 中的 IPv6 带方括号，映射的 IPv4 地址也需要按原地址检查。
+    match hostname
+        .trim_matches(['[', ']'])
+        .parse::<IpAddr>()
+        .map(|ip| ip.to_canonical())
+    {
         Ok(IpAddr::V4(ip)) => {
             ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()
         }
@@ -311,8 +317,9 @@ pub fn sniff_image_mime_type(bytes: &[u8]) -> Option<&'static str> {
 
 pub(crate) fn resize_to_png(input: Bytes, width: u32, height: u32) -> Result<Bytes> {
     ensure!(
-        (1..=MAX_RESIZE_TARGET_EDGE).contains(&width)
-            && (1..=MAX_RESIZE_TARGET_EDGE).contains(&height),
+        (1..=MAX_RESIZE_EDGE).contains(&width)
+            && (1..=MAX_RESIZE_EDGE).contains(&height)
+            && width * height <= MAX_RESIZE_TARGET_PIXELS,
         "invalid output image dimensions"
     );
     let format = image::guess_format(&input)?;
@@ -325,8 +332,8 @@ pub(crate) fn resize_to_png(input: Bytes, width: u32, height: u32) -> Result<Byt
     );
     let mut reader = ImageReader::with_format(Cursor::new(&input), format);
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_RESIZE_SOURCE_EDGE);
-    limits.max_image_height = Some(MAX_RESIZE_SOURCE_EDGE);
+    limits.max_image_width = Some(MAX_RESIZE_EDGE);
+    limits.max_image_height = Some(MAX_RESIZE_EDGE);
     limits.max_alloc = Some(MAX_RESIZE_DECODE_BYTES);
     reader.limits(limits);
     let mut image = reader.decode()?;
@@ -738,6 +745,22 @@ mod tests {
             .write_to(&mut Cursor::new(&mut input), ImageFormat::Png)
             .unwrap();
         assert!(resize_to_png(Bytes::from(input), 2, 2).is_err());
+    }
+
+    #[test]
+    fn resize_to_png_allows_long_edges_without_increasing_pixel_budget() {
+        let mut input = Vec::new();
+        DynamicImage::new_rgb8(32, 2)
+            .write_to(&mut Cursor::new(&mut input), ImageFormat::Png)
+            .unwrap();
+        let input = Bytes::from(input);
+        for (w, h) in [(8192, 1), (1, 8192)] {
+            let output = resize_to_png(input.clone(), w, h).unwrap();
+            let image = image::load_from_memory(&output).unwrap();
+            assert_eq!((image.width(), image.height()), (w, h));
+        }
+        assert!(resize_to_png(input.clone(), 8193, 1).is_err());
+        assert!(resize_to_png(input, 8192, 2049).is_err());
     }
 
     #[test]

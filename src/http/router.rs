@@ -44,11 +44,12 @@ use crate::upstream_block_cache::{
 };
 
 mod image_tasks;
-mod mai_token_nb3_images;
 mod mai_token_nb3_upscale;
 mod midjourney;
 mod request_image_error;
 mod seedream_delivery;
+mod sync_images;
+mod youzan;
 
 #[cfg(test)]
 mod ai666_tests;
@@ -831,11 +832,17 @@ async fn image_generations_action(State(state): State<AppState>, request: Reques
     let force_b64_json = state
         .config
         .should_force_openai_image_b64_json_for_upstream(&resolved.base_url);
-    let normalized_body = match crate::openai_image::normalize_request_body_for_upstream(
-        parsed_body,
-        force_b64_json,
-        &resolved.base_url,
-    ) {
+    // 有米的参考图和格式限制需要在通用校验前区分可换渠道的请求。
+    let normalized = if youzan::is_seedream(&resolved.base_url, &parsed_body) {
+        Ok(parsed_body)
+    } else {
+        crate::openai_image::normalize_request_body_for_upstream(
+            parsed_body,
+            force_b64_json,
+            &resolved.base_url,
+        )
+    };
+    let normalized_body = match normalized {
         Ok(body) => body,
         Err(err) => {
             let mut admin_entry = AdminLogEntry {
@@ -1259,6 +1266,27 @@ async fn forward_gemini_request(
             admin_entry.status_code = response.status().as_u16();
             return Ok((response, admin_entry));
         }
+        ProviderKind::Transparent
+            if target_path == mai_token_nb3::MODEL_PATH
+                && crate::provider::is_youzan_base_url(&resolved.base_url) =>
+        {
+            let (body, output_mode) = match youzan::nb3(&body, output_mode) {
+                Ok(prepared) => prepared,
+                Err(error) => return Ok(error.response(admin_entry)),
+            };
+            if output_mode == OutputMode::Url {
+                admin_entry.output_mode = "url".to_string();
+            }
+            return sync_images::forward(
+                &state,
+                &resolved,
+                body,
+                sync_images::Protocol::YouzanNb3(output_mode),
+                admin_entry,
+                block_cache_key.as_ref(),
+            )
+            .await;
+        }
         ProviderKind::MaiToken if target_path == mai_token_nb3::MODEL_PATH => {
             let invalid_input = |message| {
                 gemini_proxy_error_response(
@@ -1280,11 +1308,11 @@ async fn forward_gemini_request(
                         Ok(body) => body,
                         Err(message) => return Ok(invalid_input(message)),
                     };
-                    return mai_token_nb3_images::forward(
+                    return sync_images::forward(
                         &state,
                         &resolved,
                         body,
-                        output_mode,
+                        sync_images::Protocol::MaiTokenNb3(output_mode),
                         admin_entry,
                         block_cache_key.as_ref(),
                     )
@@ -1848,6 +1876,22 @@ async fn forward_openai_image_request(
         build_request_cache_tracking(state.admin.as_ref().map(|admin| admin.stats()));
     let provider = resolve_provider(&resolved.base_url);
 
+    if youzan::is_seedream(&resolved.base_url, &request_body) {
+        let body = match youzan::seedream(&request_body) {
+            Ok(body) => body,
+            Err(error) => return Ok(error.response(admin_entry)),
+        };
+        return sync_images::forward(
+            &state,
+            &resolved,
+            body,
+            sync_images::Protocol::YouzanSeedream,
+            admin_entry,
+            block_cache_key.as_ref(),
+        )
+        .await;
+    }
+
     let image_task_protocol = if provider.kind() == ProviderKind::MaiToken
         && crate::mai_token::is_seedream_55_office_request(&request_body)
     {
@@ -2402,7 +2446,7 @@ async fn handle_non_stream_response(
 
     if !status.is_success() {
         if expected_upscale_images.is_some() {
-            let response = mai_token_nb3_images::upstream_failure(
+            let response = sync_images::upstream_failure(
                 state,
                 resolved,
                 block_cache_key,

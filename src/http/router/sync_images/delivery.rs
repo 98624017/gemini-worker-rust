@@ -8,6 +8,68 @@ enum PreparedData {
 pub(super) async fn build_response(
     state: &AppState,
     body: &mut Value,
+    protocol: Protocol,
+    transparent: bool,
+    upload_ms: &mut i64,
+) -> Result<Response> {
+    match protocol {
+        Protocol::MaiTokenNb3(mode) => {
+            gemini_response(state, body, mode, transparent, upload_ms).await
+        }
+        Protocol::YouzanNb3(mode) => {
+            youzan_url(body)?;
+            gemini_response(state, body, mode, false, upload_ms)
+                .await
+                .map_err(|mut error| {
+                    if let Some(detail) = error.downcast_mut::<StructuredProxyError>() {
+                        detail.stage = "youzan_nb3_deliver";
+                    }
+                    error
+                })
+        }
+        Protocol::YouzanSeedream => {
+            let image = crate::openai_image::UploadedImage {
+                url: build_openai_image_output_url(&state.config, "direct", youzan_url(body)?),
+            };
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let created = crate::openai_image::extract_created_timestamp(body, now);
+            Ok(
+                Json(crate::openai_image::build_response_payload_from_uploaded(
+                    &[image],
+                    created,
+                ))
+                .into_response(),
+            )
+        }
+    }
+}
+
+fn youzan_url(body: &Value) -> Result<&str> {
+    body["data"]
+        .as_array()
+        .filter(|items| items.len() == 1)
+        .and_then(|items| items[0]["url"].as_str())
+        .filter(|url| {
+            parse_image_url(url)
+                .is_some_and(|parsed| !crate::image_io::is_forbidden_fetch_target(&parsed))
+        })
+        .ok_or_else(|| {
+            StructuredProxyError::new(
+                "上游未返回有效的单张图片地址",
+                "youzan_deliver",
+                "invalid_image_url",
+                "expected a single image at data[0].url",
+            )
+            .into()
+        })
+}
+
+async fn gemini_response(
+    state: &AppState,
+    body: &mut Value,
     mode: OutputMode,
     transparent: bool,
     upload_ms: &mut i64,

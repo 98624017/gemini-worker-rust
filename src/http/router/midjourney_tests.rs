@@ -292,9 +292,65 @@ async fn invalid_fields_are_rejected_before_creating_a_task() {
             cases.push(body);
         }
     }
-    for field in ["n", "size", "quality", "stream"] {
+    for field in ["stream", "size", "quality", "style"] {
         let mut body = valid.clone();
         body[field] = Value::Null;
+        cases.push(body);
+    }
+    for value in [
+        json!(""),
+        json!("1.5:1"),
+        json!("0:1"),
+        json!("16:0"),
+        json!("16x9"),
+        json!("1024x1024"),
+        json!("15:1"),
+        json!("1:15"),
+        json!(16),
+    ] {
+        let mut body = valid.clone();
+        body["size"] = value;
+        cases.push(body);
+    }
+    for value in [
+        json!(""),
+        json!("4K"),
+        json!("standard"),
+        json!("high"),
+        json!(1024),
+    ] {
+        let mut body = valid.clone();
+        body["quality"] = value;
+        cases.push(body);
+    }
+    for value in [
+        json!(""),
+        json!("9"),
+        json!("v9"),
+        json!("v 9"),
+        json!("9.0"),
+        json!("v9.1"),
+        json!("vivid"),
+        json!("natural"),
+        json!("8.0"),
+        json!("niji-6"),
+        json!(8.2),
+    ] {
+        let mut body = valid.clone();
+        body["style"] = value;
+        cases.push(body);
+    }
+    for body in [
+        json!({"model": "mj_fast_imagine", "prompt": "中文狐狸", "quality": "hd", "size": "5:1"}),
+        json!({"model": "mj_fast_imagine", "prompt": "中文狐狸", "quality": "2k", "size": "1:5"}),
+        json!({"model": "mj_fast_imagine", "prompt": "中文狐狸 --ar 5:1", "quality": "2K"}),
+        json!({"model": "mj_fast_imagine", "prompt": "中文狐狸 --hd", "size": "5:1"}),
+        json!({"model": "mj_fast_imagine", "prompt": "中文狐狸 --ar  5:1", "quality": "hd"}),
+        json!({"model": "mj_fast_imagine", "prompt": "中文狐狸 --v 8.1", "style": "niji-7", "quality": "hd"}),
+        json!({"model": "mj_relax_imagine", "prompt": "中文狐狸 --niji  7", "quality": "2K"}),
+        json!({"model": "mj_relax_imagine", "prompt": "中文狐狸 --hd", "style": "niji-7"}),
+        json!({"model": "mj_fast_imagine", "prompt": "中文狐狸 --niji 7 --hd --sd"}),
+    ] {
         cases.push(body);
     }
     for body in cases {
@@ -318,4 +374,97 @@ async fn invalid_fields_are_rejected_before_creating_a_task() {
         );
     }
     assert!(harness.mock.requests.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn size_quality_style_and_default_version_rewrite_prompt() {
+    let cases = [
+        (
+            json!({
+                "model": "mj_fast_imagine",
+                "prompt": "正文--ar不改 --ar  1:1 --sd --fast",
+                "size": "16:9",
+                "quality": "HD"
+            }),
+            json!({"mode": "FAST", "prompt": "正文--ar不改 --ar 16:9 --v 8.2 --hd --fast"}),
+        ),
+        (
+            json!({
+                "model": "mj_relax_imagine",
+                "prompt": "中文狐狸 --aspect 4:3 --hd --v 8.1",
+                "size": "3:2",
+                "quality": "sd"
+            }),
+            json!({"mode": "RELAX", "prompt": "中文狐狸 --v 8.1 --ar 3:2 --sd --relax"}),
+        ),
+        (
+            json!({
+                "model": "mj_fast_imagine",
+                "prompt": "中文狐狸 --v  8.1 --hd",
+                "style": "niji-7",
+                "size": "2:3",
+                "quality": "1k"
+            }),
+            json!({"mode": "FAST", "prompt": "中文狐狸 --ar 2:3 --niji 7 --fast"}),
+        ),
+        (
+            json!({
+                "model": "mj_fast_imagine",
+                "prompt": "少女站立 --niji 7",
+                "style": "v 8.1",
+                "size": "4:1",
+                "quality": "2K"
+            }),
+            json!({"mode": "FAST", "prompt": "少女站立 --ar 4:1 --v 8.1 --hd --fast"}),
+        ),
+        (
+            json!({
+                "model": "mj_fast_imagine",
+                "prompt": "少女站立 --niji 7",
+                "size": "2:3",
+                "quality": "1K"
+            }),
+            json!({"mode": "FAST", "prompt": "少女站立 --niji 7 --ar 2:3 --fast"}),
+        ),
+        (
+            json!({
+                "model": "mj_fast_imagine",
+                "prompt": "超宽横幅",
+                "size": "14:1",
+                "quality": "sd",
+                "style": "8.2",
+                "n": 4
+            }),
+            json!({"mode": "FAST", "prompt": "超宽横幅 --ar 14:1 --v 8.2 --sd --fast"}),
+        ),
+        (
+            json!({
+                "model": "mj_relax_imagine",
+                "prompt": "兼容空n",
+                "n": null
+            }),
+            json!({"mode": "RELAX", "prompt": "兼容空n --v 8.2 --relax"}),
+        ),
+    ];
+    let mut replies = Vec::new();
+    for _ in &cases {
+        replies.push(json!({"code": 1, "result": "rewrite-task"}));
+        replies.push(json!({
+            "status": "SUCCESS",
+            "imageUrls": [{"url": "https://img.example/1.png"}]
+        }));
+    }
+    let harness = Harness::new(replies).await;
+    for (body, expected) in cases {
+        let response = harness.request(body).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let _: Value = response.json().await.unwrap();
+        let requests = harness.mock.requests.lock().await;
+        let submitted = requests
+            .iter()
+            .rev()
+            .find(|r| r.uri.ends_with("/submit/imagine"))
+            .unwrap();
+        assert_eq!(submitted.body, expected);
+    }
 }

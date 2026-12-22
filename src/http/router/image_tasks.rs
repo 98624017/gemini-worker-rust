@@ -1,7 +1,7 @@
 use super::*;
 use crate::openai_image::TaskState;
 
-mod doudou_delivery;
+mod delivery;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_CONSECUTIVE_FAILURES: usize = 5;
@@ -16,7 +16,41 @@ pub(super) enum Protocol {
     DouDou,
 }
 
+struct Delivery {
+    channel: &'static str,
+    asset_host: &'static str,
+    dimensions: (u32, u32),
+}
+
 impl Protocol {
+    fn prepare(self, body: &Value) -> Result<(Value, Option<Delivery>)> {
+        match self {
+            Self::MaiToken => Ok((crate::mai_token::build_request_body(body)?, None)),
+            Self::MaiTokenOffice => Ok((crate::mai_token::build_office_request_body(body)?, None)),
+            Self::Mikoto => {
+                let (payload, dimensions) = crate::mikoto::build_request_body(body)?;
+                let delivery = (body["model"] == crate::mikoto::MODEL).then_some(Delivery {
+                    channel: "Mikoto",
+                    asset_host: "oss.mikoto.vip",
+                    dimensions,
+                });
+                Ok((payload, delivery))
+            }
+            Self::DouDou => {
+                let payload = crate::doudou::build_request_body(body)?;
+                let delivery = payload["aspect_ratio"]
+                    .as_str()
+                    .and_then(crate::openai_image::seedream_2k_dimensions)
+                    .map(|dimensions| Delivery {
+                        channel: "DouDou",
+                        asset_host: "api.7887.mom",
+                        dimensions,
+                    });
+                Ok((payload, delivery))
+            }
+        }
+    }
+
     fn stage(self, name: &str) -> String {
         let prefix = match self {
             Self::MaiToken => "mai_token",
@@ -71,14 +105,8 @@ pub(super) async fn handle(
     }
     .into();
     entry.upstream_stage = protocol.stage("validate_request");
-    let payload = match protocol {
-        Protocol::MaiToken => crate::mai_token::build_request_body(&body),
-        Protocol::MaiTokenOffice => crate::mai_token::build_office_request_body(&body),
-        Protocol::Mikoto => crate::mikoto::build_request_body(&body),
-        Protocol::DouDou => crate::doudou::build_request_body(&body),
-    };
-    let payload = match payload {
-        Ok(payload) => payload,
+    let (payload, delivery) = match protocol.prepare(&body) {
+        Ok(request) => request,
         Err(error) => {
             let response = error_response(
                 &entry,
@@ -91,13 +119,7 @@ pub(super) async fn handle(
             return (response, entry);
         }
     };
-    let target_dimensions = match protocol {
-        Protocol::MaiToken | Protocol::MaiTokenOffice | Protocol::Mikoto => None,
-        Protocol::DouDou => payload["aspect_ratio"]
-            .as_str()
-            .and_then(crate::openai_image::seedream_2k_dimensions),
-    };
-    if target_dimensions.is_some()
+    if let Some(target) = &delivery
         && let Err(error) = state.config.validate_bucket_upload()
     {
         entry.upstream_stage = protocol.stage("validate_delivery");
@@ -107,7 +129,7 @@ pub(super) async fn handle(
             StatusCode::SERVICE_UNAVAILABLE,
             "proxy",
             "r2_not_configured",
-            "DouDou 图片交付需要配置 R2",
+            &format!("{} 图片交付需要配置 R2", target.channel),
         );
         entry.status_code = response.status().as_u16();
         return (response, entry);
@@ -126,10 +148,9 @@ pub(super) async fn handle(
     entry.upstream_build_ms = started.elapsed().as_millis() as i64;
     let response = match result {
         Ok(Ok((urls, created))) => {
-            let images = match target_dimensions {
-                Some(dimensions) => {
-                    doudou_delivery::materialize(state, &urls, dimensions, &mut entry, deadline)
-                        .await
+            let images = match delivery {
+                Some(target) => {
+                    delivery::materialize(state, &urls, target, &mut entry, deadline).await
                 }
                 None => Ok(urls
                     .into_iter()

@@ -1,7 +1,7 @@
 use super::*;
 use crate::image_io::{inspect_upscale_reference, sniff_image_mime_type, upscale_image_format};
 use crate::request_materialize::MaterializedRequestImages;
-use mai_token_nb3_images::{InlineSource, parse_image_url, verified_inline};
+use sync_images::{InlineSource, parse_image_url, verified_inline};
 use tokio::sync::Semaphore;
 
 // 限制并行解码的内存开销，8K RGBA 单帧可达 256 MiB。

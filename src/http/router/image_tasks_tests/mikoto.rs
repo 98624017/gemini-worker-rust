@@ -66,14 +66,14 @@ async fn custom_pixels_submit_once_and_poll_the_same_channel() {
 #[tokio::test]
 async fn forwards_newapi_model_and_converts_all_client_2k_ratios_to_pixels() {
     let cases = [
-        ("seedream-5.5", "1:1", "2048x2048"),
+        ("seedream-5.5-b", "1:1", "2048x2048"),
         ("seedream-5.5-b", "3:4", "1728x2304"),
         ("seedream-5.5-c", "16:9", "2560x1440"),
         ("seedream-5.5-d", "4:3", "2304x1728"),
         ("seedream-5.5-preview-v2", "9:16", "1440x2560"),
-        ("seedream-5.5", "2:3", "1664x2496"),
-        ("seedream-5.5", "3:2", "2496x1664"),
-        ("seedream-5.5", "21:9", "3024x1296"),
+        ("seedream-5.5-b", "2:3", "1664x2496"),
+        ("seedream-5.5-b", "3:2", "2496x1664"),
+        ("seedream-5.5-b", "21:9", "3024x1296"),
     ];
     let reply = MockReply::json(json!({"data": [{"url": "https://oss.mikoto.vip/i/res.png"}]}));
     let h = Harness::new(vec![reply; cases.len()]).await;
@@ -100,6 +100,73 @@ async fn forwards_newapi_model_and_converts_all_client_2k_ratios_to_pixels() {
         assert_eq!(request.body, body);
     }
     assert_eq!(h.mock.requests.lock().await.len(), cases.len());
+}
+
+#[tokio::test]
+async fn plain_model_checks_storage_before_billing_but_b_keeps_its_url() {
+    let image = "https://oss.mikoto.vip/i/long.png";
+    let h = Harness::new(vec![MockReply::json(json!({"data": [{"url":image}]}))]).await;
+    for body in [
+        json!({"model": "seedream-5.5", "prompt":"p", "size":"2K", "aspect_ratio":"16:9"}),
+        json!({"model": "seedream-5.5", "prompt":"p", "size":"8192x512"}),
+    ] {
+        let response = h
+            .request(body)
+            .bearer_auth(token(&h, "api.mikoto.vip"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let error = response.json::<Value>().await.unwrap();
+        assert_eq!(error["error"]["stage"], "mikoto_validate_delivery");
+        assert_eq!(error["error"]["kind"], "r2_not_configured");
+    }
+    assert!(h.mock.requests.lock().await.is_empty());
+    let response = h
+        .request(json!({"model":"seedream-5.5-b","prompt":"p","size":"8192x512"}))
+        .bearer_auth(token(&h, "api.mikoto.vip"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["data"][0]["url"],
+        proxy_url(image)
+    );
+}
+
+#[tokio::test]
+async fn plain_model_rejects_untrusted_assets_and_keeps_the_task_id() {
+    let h = Harness::with_config(
+        vec![MockReply::json(json!({
+            "task_id":"imgtask_done", "status":"completed",
+            "result":{"data":[{"url":"https://oss.mikoto.vip.example/i/a.png?sig=secret"}]}
+        }))],
+        |config| {
+            config.r2_endpoint = "http://127.0.0.1:1".into();
+            config.r2_bucket = "test-bucket".into();
+            config.r2_access_key_id = "test-key".into();
+            config.r2_secret_access_key = "test-secret".into();
+            config.r2_public_base_url = "https://img.example".into();
+        },
+    )
+    .await;
+    let response = h
+        .request(json!({"model":"seedream-5.5","prompt":"p","size":"750x8000"}))
+        .bearer_auth(token(&h, "api.mikoto.vip"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["kind"], "image_delivery_failed");
+    assert_eq!(body["error"]["stage"], "mikoto_fetch_result");
+    assert_eq!(body["error"]["upstream_task_id"], "imgtask_done");
+    assert!(!body.to_string().contains("sig=secret"));
+    let requests = h.mock.requests.lock().await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["size"], "750x8000");
+    assert_eq!(requests[0].body["model"], "seedream-5.5");
 }
 
 #[tokio::test]

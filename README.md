@@ -33,6 +33,7 @@
 | `grsai` | `grsai.com`、`*.grsai.com` | 同步单次请求到 `/v1/draw/nano-banana` |
 | `aiapidev` | `www.aiapipro.vip` | 创建任务并轮询结果 |
 | `mai-token` | 精确匹配 `api.mai-token.com` | Gemini NB3 的生成和编辑走同步 Images，高清放大走原生 Gemini。OpenAI 的 Seedream 任务按模型选择 MAI 图片或视频兼容接口并等待结果 |
+| [有米](docs/youzan-images.md) | 精确匹配 `api.youzan666.vip` | Seedream 5.5 和全能图片 3 转为同步 Images。超出渠道能力时先返回 503，供 New API 换渠道 |
 | `mikoto` | 精确匹配 `api.mikoto.vip`，模型为 `seedream-5.5` 或其连字符后缀别名，保留 `seedream-5.5-office` 原路由 | 原样发送 NewAPI 选择的模型名，按 2K 固定比例或自定义像素异步生图 |
 | `doudou` | 精确匹配 `dou.7887.mom`，模型为 `seedream-5.5` | 提交图片请求并处理异步结果 |
 | `transparent` | 其他上游 | 保持现有 Gemini/OpenAI 透明转发 |
@@ -283,7 +284,7 @@ export MALLOC_CONF="background_thread:true,dirty_decay_ms:100,muzzy_decay_ms:100
 ### 转存桶
 
 `OBJECT_STORAGE_PROVIDER` 为所有转存桶上传选择供应商。默认 `r2`，也可以设置为 `oss`。
-DouDou 和 AI666 的固定比例 2K 图片在所有 `IMAGE_HOST_MODE` 模式下都上传到所选的桶。
+DouDou 和 AI666 的固定比例 2K 图片，以及 Mikoto `seedream-5.5` 指定 `size` 的图片，在所有 `IMAGE_HOST_MODE` 模式下都上传到所选的桶。
 
 #### Cloudflare R2
 
@@ -328,6 +329,8 @@ DouDou 和 AI666 的固定比例 2K 图片在所有 `IMAGE_HOST_MODE` 模式下�
   未传参考图时不添加该字段。本层默认最多接受 10 张参考图。
 - 上游 host 为 `api.mikoto.vip` 时，[Mikoto Seedream 5.5](docs/mai-token-seedream55.md#mikoto-普通版与自定义尺寸)
   将 `size=2K` 和 `aspect_ratio` 按下方共享尺寸表转为像素，手填宽高按原尺寸提交。两种请求均支持最多 6 张参考图。
+  若 NewAPI 映射后的模型为 `seedream-5.5`，代理从 `oss.mikoto.vip` 下载原图，按请求尺寸居中裁切、等比缩放后转存为 PNG。
+  `seedream-5.5-b` 等后缀模型沿用上游链接。未传 `size` 的原生请求继续直通。
 - 上游 host 为 `us.ai666.live` 且模型以 `seedream-` 或 `doubao-seedream-` 开头时，
   以 JSON 发送到 `/v1/images/generations`，`response_format` 为 `url`。
   此规则优先于 `OPENAI_IMAGE_EDITS_UPSTREAM_DOMAINS` 和 `OPENAI_IMAGE_B64_JSON_UPSTREAM_DOMAINS`。
@@ -336,6 +339,7 @@ DouDou 和 AI666 的固定比例 2K 图片在所有 `IMAGE_HOST_MODE` 模式下�
   2K 固定比例按下方共享尺寸表发送像素 `size`，出图后校准为对应的 PNG 尺寸并上传转存桶。
 - 上游 host 为 `888api.xin` 且模型为 `seedream-5.5` 时，文生图和参考图均同步提交到 JSON
   `/v1/images/generations`。代理将 `aspect_ratio` 换算为 2K 像素尺寸，最多接受 10 张 HTTPS 参考图。
+- 上游 host 为 `api.youzan666.vip` 时，[有米图片适配](docs/youzan-images.md)将普通版 `seedream-5.5` 和 Gemini `gemini-nano-banana-3` 的档位、比例和参考图转为 `quality`、`aspectRatio` 和 `referenceUrls`，固定向 Images 请求单张 URL。
 - 上游 host 为 `dou.7887.mom` 且模型为 `seedream-5.5` 时，提交 JSON 到
   `/v1/images/generations`，固定请求 `quality=2K`，传递 `aspect_ratio`，最多接受 10 张参考图并统一为 `images`。
   异步任务通过 `GET /v1/images/{id}` 等待完成。对下方 888API 尺寸表涵盖的八个固定比例，

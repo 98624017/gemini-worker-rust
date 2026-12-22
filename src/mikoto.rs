@@ -3,6 +3,7 @@ use anyhow::{Result, anyhow, ensure};
 use serde_json::{Value, json};
 use url::Url;
 
+pub(crate) const MODEL: &str = "seedream-5.5";
 const CUSTOM_SIZE_MODEL: &str = "seedream-5.5-office-size";
 const MAX_EDGE: u32 = 8192;
 const MAX_RATIO: u32 = 16;
@@ -18,14 +19,14 @@ pub(crate) fn matches(base_url: &str, body: &Value) -> bool {
     if model != CUSTOM_SIZE_MODEL && body.get("size").is_none() {
         return false;
     }
-    let seedream = model == "seedream-5.5"
+    let seedream = model == MODEL
         || model
             .strip_prefix("seedream-5.5-")
             .is_some_and(|alias| !matches!(alias, "" | "office"));
     seedream && crate::provider::is_mikoto_base_url(base_url)
 }
 
-fn request_size(body: &Value) -> Result<String> {
+fn request_size(body: &Value) -> Result<(u32, u32)> {
     ensure!(
         ["ratio", "resolution", "output_resolution"]
             .iter()
@@ -41,15 +42,14 @@ fn request_size(body: &Value) -> Result<String> {
             body["model"] != CUSTOM_SIZE_MODEL,
             "Mikoto 自定义尺寸必须为宽x高"
         );
-        let (width, height) = body
+        return body
             .get("aspect_ratio")
             .map_or(Some("1:1"), Value::as_str)
             .map(str::trim)
             .and_then(seedream_2k_dimensions)
             .ok_or_else(|| {
                 anyhow!("Mikoto 2K 不支持该 aspect_ratio，请选择 Seedream 5.5 固定比例")
-            })?;
-        return Ok(format!("{width}x{height}"));
+            });
     }
     ensure!(
         body.get("aspect_ratio").is_none(),
@@ -58,7 +58,7 @@ fn request_size(body: &Value) -> Result<String> {
     pixel_size(&body["size"])
 }
 
-fn pixel_size(size: &Value) -> Result<String> {
+fn pixel_size(size: &Value) -> Result<(u32, u32)> {
     let (w, h) = size
         .as_str()
         .and_then(|raw| raw.trim().split_once(['x', 'X']))
@@ -78,10 +78,10 @@ fn pixel_size(size: &Value) -> Result<String> {
         w.max(h) <= w.min(h) * MAX_RATIO,
         "Mikoto size 宽高比须在 1:{MAX_RATIO} 至 {MAX_RATIO}:1 之间"
     );
-    Ok(format!("{w}x{h}"))
+    Ok((w, h))
 }
 
-pub(crate) fn build_request_body(body: &Value) -> Result<Value> {
+pub(crate) fn build_request_body(body: &Value) -> Result<(Value, (u32, u32))> {
     let prompt = body["prompt"].as_str().unwrap_or_default().trim();
     ensure!(
         !prompt.is_empty() && prompt.chars().count() <= MAX_PROMPT_CHARS,
@@ -101,8 +101,9 @@ pub(crate) fn build_request_body(body: &Value) -> Result<Value> {
         Some(Value::Bool(value)) => *value,
         _ => return Err(anyhow!("Mikoto watermark 必须是布尔值")),
     };
+    let (width, height) = request_size(body)?;
     let mut payload = json!({
-        "model": body["model"], "prompt": prompt, "size": request_size(body)?,
+        "model": body["model"], "prompt": prompt, "size": format!("{width}x{height}"),
         "n": 1, "watermark": watermark, "response_format": "url"
     });
     // OpenAI 入口已校验 URL，并把多个别名合并到同一个数组。
@@ -117,7 +118,7 @@ pub(crate) fn build_request_body(body: &Value) -> Result<Value> {
         );
         payload["image"] = Value::Array(images.clone());
     }
-    Ok(payload)
+    Ok((payload, (width, height)))
 }
 
 pub(crate) fn task_id(body: &Value) -> Result<String> {

@@ -196,9 +196,10 @@ async fn invalid_relax_input_is_rejected_before_task_creation() {
         ("images", json!([1])),
         ("reference_images", json!(["QUJDREVGRw=="])),
         ("image", json!(["data:image/png;base64,AQID"])),
-        ("n", json!(1)),
         ("size", json!("1024x1024")),
-        ("quality", json!("high")),
+        ("size", json!("15:1")),
+        ("quality", json!("4K")),
+        ("style", json!("9")),
         ("stream", json!(false)),
     ] {
         let mut request = json!({"model": "mj_relax_imagine", "prompt": "中文狐狸 --v 8.1"});

@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 mod doudou;
 mod mai_token_nb3;
 mod mikoto;
+mod youzan;
 
 const TIMER_TICK: Duration = Duration::from_millis(1);
 const PROXY_PREFIX: &str = "https://proxy.example/base/proxy/image?url=";
@@ -138,6 +139,8 @@ impl Harness {
             .resolve("api.mai-token.com.evil.example", upstream_addr)
             .resolve("api.mikoto.vip", upstream_addr)
             .resolve("api.mikoto.vip.evil.example", upstream_addr)
+            .resolve("api.youzan666.vip", upstream_addr)
+            .resolve("api.youzan666.vip.evil.example", upstream_addr)
             .resolve("dou.7887.mom", upstream_addr)
             .resolve("dou.7887.mom.evil.example", upstream_addr)
             .resolve("other.example", upstream_addr)

@@ -8,8 +8,32 @@ use tokio::sync::mpsc;
 
 use super::*;
 
+#[test]
+fn mikoto_delivers_the_same_dimensions_it_requests() {
+    for (size, ratio, dimensions) in [
+        ("2K", Some("16:9"), (2560, 1440)),
+        ("2k", None, (2048, 2048)),
+        ("750X8000", None, (750, 8000)),
+        ("8192x512", None, (8192, 512)),
+        ("512x8192", None, (512, 8192)),
+    ] {
+        let mut body = json!({"model":"seedream-5.5","prompt":"p","size":size});
+        if let Some(ratio) = ratio {
+            body["aspect_ratio"] = json!(ratio);
+        }
+        let (payload, target) = Protocol::Mikoto.prepare(&body).unwrap();
+        let target = target.unwrap();
+        assert_eq!(target.asset_host, "oss.mikoto.vip");
+        assert_eq!(target.dimensions, dimensions);
+        assert_eq!(
+            payload["size"],
+            format!("{}x{}", dimensions.0, dimensions.1)
+        );
+    }
+}
+
 #[tokio::test]
-async fn resized_png_is_uploaded_to_configured_bucket_in_legacy_host_mode() {
+async fn resized_seedream_png_is_uploaded_to_configured_bucket_in_legacy_host_mode() {
     let mut png = Cursor::new(Vec::new());
     DynamicImage::new_rgb8(4, 4)
         .write_to(&mut png, ImageFormat::Png)
