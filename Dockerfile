@@ -9,12 +9,7 @@ COPY src ./src
 
 RUN cargo build --release --locked
 
-FROM debian:trixie-slim AS runtime
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --create-home --uid 10001 appuser
+FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
 
 WORKDIR /app
 
@@ -26,6 +21,6 @@ ENV MALLOC_CONF=background_thread:true,dirty_decay_ms:500,muzzy_decay_ms:500
 
 EXPOSE 8787
 
-USER appuser
+USER 10001:999
 
 ENTRYPOINT ["/usr/local/bin/rust-sync-proxy"]

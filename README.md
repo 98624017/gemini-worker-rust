@@ -618,6 +618,7 @@ python3 scripts/benchmark_docker_mock_upstream.py \
 这条脚本的边界是：
 
 - Docker 里跑 `rust-sync-proxy`
+- 通过宿主机的 `docker top` 采集 `rust-sync-proxy` 进程的 RSS，单位为 KiB
 - 请求侧使用 3 个真实图片 URL
 - 上游使用本地 mock
 - mock 上游每次返回 1 张约 `20MB` 的 base64 图片
@@ -629,6 +630,8 @@ python3 scripts/benchmark_docker_mock_upstream.py \
 - `rss-samples.csv`
 - `stats-samples.csv`
 - `requests.csv`
+
+如果整轮没有采集到 RSS，脚本会向标准错误输出警告，将 `peakRssKb` 记为 `null`，并保留其余压测结果。
 
 其中 benchmark 现在会顺序跑两轮同样的请求：
 
@@ -681,6 +684,10 @@ GO_IMPL_ROOT=/path/to/go-implementation \
 - `spillBytesTotal`
 
 ## Docker
+
+本地构建和 CI 发布都使用 `gcr.io/distroless/cc-debian13:nonroot` 运行镜像，
+以 `10001:999`（UID:GID）运行。挂载缓存或临时目录时，请确保该用户有写入权限。
+镜像不含 shell 和 `cat`，可在宿主机使用 `docker logs` 和 `docker top` 排查问题。
 
 构建镜像：
 

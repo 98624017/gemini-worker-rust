@@ -1,5 +1,7 @@
 import base64
 import importlib.util
+import io
+import json
 import subprocess
 import sys
 import tempfile
@@ -20,6 +22,14 @@ SPEC.loader.exec_module(MODULE)
 
 
 class BenchmarkHelperTest(unittest.TestCase):
+    def test_parse_vmrss_kb_selects_proxy_from_docker_top(self) -> None:
+        output = "PID    RSS    COMMAND\n12     860    docker-init\n13   7664   rust-sync-proxy\n"
+        self.assertEqual(MODULE.parse_vmrss_kb(output), 7664)
+
+    def test_parse_vmrss_kb_ignores_missing_or_invalid_samples(self) -> None:
+        for output in ("", "12 860 docker-init", "13 - rust-sync-proxy"):
+            self.assertIsNone(MODULE.parse_vmrss_kb(output))
+
     def test_build_base64_payload_hits_target_size(self) -> None:
         payload = MODULE.build_base64_payload(20 * 1024 * 1024)
         self.assertEqual(len(payload), 20 * 1024 * 1024)
@@ -301,6 +311,40 @@ class BenchmarkHelperTest(unittest.TestCase):
         self.assertEqual(max_seen_id, 13)
         self.assertTrue(gap_detected)
         self.assertEqual(sorted(items_by_id), [12, 13])
+
+    def test_main_preserves_results_without_rss_samples(self) -> None:
+        with tempfile.TemporaryDirectory() as output_dir:
+            argv = [
+                "bench", "--output-dir", output_dir, "--total-requests", "1",
+                "--cooldown-seconds", "0", *(["--image-url", "https://img.example/a.png"] * 3),
+            ]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(sys, "stdout", new_callable=io.StringIO) as stdout,
+                mock.patch.object(sys, "stderr", new_callable=io.StringIO) as stderr,
+                mock.patch.multiple(
+                    MODULE,
+                    start_mock_server=mock.Mock(return_value=(mock.Mock(), 19090)),
+                    run_command=mock.Mock(return_value=subprocess.CompletedProcess(
+                        ["docker"], 0, stdout="container-id"
+                    )),
+                    wait_for_proxy=mock.Mock(),
+                    read_admin_logs=mock.Mock(return_value=[]),
+                    sample_admin_stats=mock.Mock(),
+                    sample_admin_logs=mock.Mock(),
+                    run_load=mock.Mock(return_value=[MODULE.RequestResult(1, 0, 1, 200, True, "")]),
+                ),
+            ):
+                self.assertEqual(MODULE.main(), 0)
+
+            summary = json.loads(stdout.getvalue())
+            self.assertIsNone(summary["peakRssKb"])
+            self.assertEqual(summary["successRequests"], 1)
+            self.assertIn("docker top", stderr.getvalue())
+            output = Path(output_dir)
+            self.assertEqual(json.loads((output / "summary.json").read_text()), summary)
+            self.assertIn("proxy,1,", (output / "requests.csv").read_text())
+            self.assertEqual((output / "rss-samples.csv").read_text(), "timestamp,vmrssKb\n")
 
     def test_main_preserves_original_setup_error_instead_of_post_cleanup_crashing(
         self,

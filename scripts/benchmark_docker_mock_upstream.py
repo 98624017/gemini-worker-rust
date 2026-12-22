@@ -6,7 +6,6 @@ import base64
 import csv
 import json
 import os
-import re
 import socket
 import subprocess
 import sys
@@ -34,7 +33,6 @@ DEFAULT_UPSTREAM_API_KEY = "bench-upstream-key"
 DEFAULT_IMAGE = "rust-sync-proxy:jemalloc-test"
 DEFAULT_MOCK_BIND_HOST = "0.0.0.0"
 DEFAULT_MOCK_LOCALHOST = "127.0.0.1"
-VMRSS_PATTERN = re.compile(r"^VmRSS:\s+(\d+)\s+kB$", re.MULTILINE)
 PASSTHROUGH_ENV_NAMES = (
     "IMAGE_HOST_MODE",
     "EXTERNAL_IMAGE_PROXY_PREFIX",
@@ -437,11 +435,12 @@ def wait_for_proxy(base_url: str, auth_header: str, timeout_seconds: float) -> N
     raise RuntimeError(last_error)
 
 
-def parse_vmrss_kb(status_text: str) -> int | None:
-    match = VMRSS_PATTERN.search(status_text)
-    if not match:
-        return None
-    return int(match.group(1))
+def parse_vmrss_kb(top_output: str) -> int | None:
+    for line in top_output.splitlines():
+        fields = line.split()
+        if len(fields) == 3 and fields[2] == "rust-sync-proxy" and fields[1].isdecimal():
+            return int(fields[1])
+    return None
 
 
 def sample_rss(
@@ -453,7 +452,7 @@ def sample_rss(
     while not stop_event.is_set():
         sampled_at = time.time()
         result = run_command(
-            ["docker", "exec", container_name, "cat", "/proc/1/status"],
+            ["docker", "top", container_name, "-eo", "pid,rss,comm"],
             timeout=10.0,
         )
         vmrss_kb = None
@@ -940,7 +939,9 @@ def main() -> int:
     comparison = build_comparison_summary(direct_results, proxy_results)
     proxy_request_rows = [row for row in request_rows if row["target"] == "proxy"]
     success_durations = [row["durationMs"] for row in proxy_request_rows if row["ok"]]
-    peak_rss_kb = max((row["vmrssKb"] for row in rss_rows), default=0)
+    peak_rss_kb = max((row["vmrssKb"] for row in rss_rows), default=None)
+    if peak_rss_kb is None:
+        print("警告：docker top 未采集到 rust-sync-proxy 的 RSS，peakRssKb 为 null", file=sys.stderr)
     final_stats = stats_rows[-1] if stats_rows else {}
     admin_log_stage_summary = build_admin_log_stage_summary(benchmark_log_items)
 
