@@ -16,48 +16,11 @@
 - 已实现响应侧过滤 `thought: true` 思考草稿图，保留同一 candidate 中的多张正式成图
 - 已实现 `output=url`。支持原有图床，也可转存到 Cloudflare R2 或阿里云 OSS
 - 已实现 Go 风格 `admin` 路由与 Basic Auth
-- 已实现特殊上游 Markdown 图片结果归一化
+- 已实现 Markdown 图片结果归一化
 - 已实现请求侧内存缓存、磁盘缓存与后台桥接下载
 - 已有 Rust 集成测试
 - 已有可选的 Go/Rust 对照脚本
-- Magic FAST OpenAI 文生图调用说明见 [docs/magic-fast-openai.md](docs/magic-fast-openai.md)
-- MAI Seedream 5.5 调用说明见 [docs/mai-token-seedream55.md](docs/mai-token-seedream55.md)
-- MAI Nano Banana 3 的透明生图与高清放大见 [NB3 调用说明](docs/mai-token-nb3.md)
-
-## 支持的上游 Provider
-
-请求会先根据解析出的 `UPSTREAM_BASE_URL` 或请求头覆盖地址选择 provider：
-
-| Provider | 匹配域名 | 行为 |
-| --- | --- | --- |
-| `grsai` | `grsai.com`、`*.grsai.com` | 同步单次请求到 `/v1/draw/nano-banana` |
-| `aiapidev` | `www.aiapipro.vip` | 创建任务并轮询结果 |
-| `mai-token` | 精确匹配 `api.mai-token.com` | Gemini NB3 的生成和编辑走同步 Images，高清放大走原生 Gemini。OpenAI 的 Seedream 任务按模型选择 MAI 图片或视频兼容接口并等待结果 |
-| [有米](docs/youzan-images.md) | 精确匹配 `api.youzan666.vip` | Seedream 5.5 和全能图片 3 转为同步 Images。超出渠道能力时先返回 503，供 New API 换渠道 |
-| `mikoto` | 精确匹配 `api.mikoto.vip`，模型为 `seedream-5.5` 或其连字符后缀别名，保留 `seedream-5.5-office` 原路由 | 原样发送 NewAPI 选择的模型名，按 2K 固定比例或自定义像素异步生图 |
-| `doudou` | 精确匹配 `dou.7887.mom`，模型为 `seedream-5.5` | 提交图片请求并处理异步结果 |
-| `transparent` | 其他上游 | 保持现有 Gemini/OpenAI 透明转发 |
-
-Seedream 5.5 Office 使用同一个 `POST /v1/images/generations` 入口，按渠道与请求模型分流。
-固定比例预设向 MAI 发送 `seedream-5.5-office`、`size=1K/2K/3K` 和 `aspect_ratio`。
-手填宽高使用 `seedream-5.5-office-size` 和 `size=宽x高`。NewAPI 可将它和普通版 `seedream-5.5` 映射到同一个 Mikoto 模型，也可分别映射。详见 [渠道配置](docs/mai-token-seedream55.md#office-接口请求)。
-
-使用 MAI Seedream 兼容接口的调用方通过 `POST /v1/images/generations` 传入
-`size`、`aspect_ratio` 和 `image` 数组等字段。内部固定使用 `/v1/videos` 兼容图片任务接口，
-映射为 `quality=1440p`、`aspect_ratio`、`image_urls` 和可选 `seed`。
-代理在同一 HTTP 请求内等待任务完成，读取 `metadata.url`，
-统一返回 `created`、`data[].url` 和兼容 `usage`。本分支固定生成 `2K`，
-兼容 `size=1K`，拒绝 `4K`，参考图合计最多 10 张。
-完整参数、超时及任务错误字段见 [MAI Seedream 5.5 调用说明](docs/mai-token-seedream55.md)。
-
-`grsai` 支持 Gemini `generateContent` 和 OpenAI `/v1/images/generations`。
-Gemini 模型映射：
-
-| Gemini 模型名 | grsai 模型名 |
-| --- | --- |
-| `gemini-3-pro-image-preview` | `nano-banana-pro` |
-| `gemini-2.5-flash-image` | `nano-banana-fast` |
-| `gemini-3.1-flash-image-preview` | `nano-banana-2` |
+- 支持 OpenAI 兼容的图片生成接口
 
 ## 路由
 
@@ -74,18 +37,19 @@ Gemini 模型映射：
 
 如果 `cargo` 不在 PATH，可直接使用 `~/.cargo/bin/cargo`。
 
-先复制一份环境变量模板：
+首次运行时，将配置模板复制到用户主目录。已有配置文件会保留。
 
 ```bash
-cp .env.example .env
+cp -n .env.example "$HOME/.rust-sync-proxy.env"
 ```
 
-```bash
-export PORT=8787
-export UPSTREAM_BASE_URL="https://magic666.top"
-export UPSTREAM_API_KEY="your-upstream-key"
+编辑 `~/.rust-sync-proxy.env`，填入实际配置并替换占位值。使用 Bash 在子 Shell 中加载配置并启动服务。
 
-~/.cargo/bin/cargo run
+```bash
+(
+  set -a
+  source "$HOME/.rust-sync-proxy.env" && ~/.cargo/bin/cargo run
+)
 ```
 
 本地构建：
@@ -125,44 +89,9 @@ export MALLOC_CONF="background_thread:true,dirty_decay_ms:100,muzzy_decay_ms:100
 
 - `PORT`
   默认 `8787`
-- `UPSTREAM_BASE_URL`
-  默认 `https://magic666.top`
-- `UPSTREAM_API_KEY`
-  必填；为空时请求返回 `401`
-- `GEMINI_8K_BLOCKED_UPSTREAM_HOSTS`
-  默认留空。填逗号分隔的上游主机名或 IP，例如 `api-a.example.com,api-b.example.com`。
-  当本次选定的上游 host 精确命中列表，且 Gemini 请求的 `generationConfig.imageConfig.imageSize` 为 `8K`（大小写均可），代理直接返回 HTTP `503`。
-  MaiToken NB3 自带 8K 透明图的组合拦截。要保留该渠道的普通 8K，请将其主机留在此全量禁用名单之外。详见 [NB3 渠道重试](docs/mai-token-nb3.md#new-api-渠道重试)。
-  对接 New API 时，将重试次数设为至少 `1`，并将 `503` 保留在重试状态码范围内。要让首次重试切到可生成 8K 的渠道，将可用渠道配置在同一模型和分组的下一档优先级。
-- `UPSTREAM_TIMEOUT_MS`
-  上游请求总超时，默认 `600000`。MAI、Mikoto 和 DouDou Seedream 5.5 的请求体读取、任务提交与轮询共享此预算
-- `UPSTREAM_CONNECT_TIMEOUT_MS`
-  连接上游阶段超时；默认 `30000`
-- `UPSTREAM_INSECURE_SKIP_VERIFY`
-  默认关闭；设为 `true`/`1` 时，上游请求跳过 TLS 证书校验。只建议在确认上游
-  证书链异常且能接受中间人风险时临时开启
 - `MALLOC_CONF`
   `jemalloc` 运行时参数；镜像默认
   `background_thread:true,dirty_decay_ms:500,muzzy_decay_ms:500`
-
-### 上游覆盖
-
-每个请求都可以通过 Header 覆盖上游：
-
-- `x-goog-api-key: <apiKey>`
-- `x-goog-api-key: <baseUrl>|<apiKey>`
-- `Authorization: Bearer <apiKey>`
-- `Authorization: Bearer <baseUrl>|<apiKey>`
-- `x-goog-api-key: <baseUrl1>|<apiKey1>,<baseUrl2>|<apiKey2>`
-- `Authorization: Bearer <baseUrl1>|<apiKey1>,<baseUrl2>|<apiKey2>`
-
-双上游仅支持**请求头覆盖**，不支持通过环境变量配置双 key。
-
-行为规则：
-
-- 默认使用第 1 组 `baseUrl1/apiKey1`
-- 仅当请求体 `generationConfig.imageConfig.imageSize` 为 `4k` 或 `4K` 时，切到第 2 组 `baseUrl2/apiKey2`
-- token 含逗号但不能解析成两组合法 `<baseUrl>|<apiKey>` 时，请求返回 `400`
 
 ### 图片代理
 
@@ -174,10 +103,6 @@ export MALLOC_CONF="background_thread:true,dirty_decay_ms:100,muzzy_decay_ms:100
 - `EXTERNAL_IMAGE_PROXY_PREFIX`
   非空时优先使用；把图片 URL 包装为
   `${EXTERNAL_IMAGE_PROXY_PREFIX}<escaped-url>`
-- `OPENAI_IMAGE_UPSTREAM_URL_PROXY_PREFIX`
-  仅影响 `POST /v1/images/generations` 成功响应里的 `data[].url`
-  直链；默认关闭。非空时，会把上游直链包装为
-  `${OPENAI_IMAGE_UPSTREAM_URL_PROXY_PREFIX}<escaped-url>`
 - `PROXY_STANDARD_OUTPUT_URLS`
   默认开启，控制原有图床上传结果是否包装代理前缀，也适用于转存失败后回退到原有图床的结果。
 - `PROXY_BUCKET_OUTPUT_URLS`
@@ -186,9 +111,6 @@ export MALLOC_CONF="background_thread:true,dirty_decay_ms:100,muzzy_decay_ms:100
   `PROXY_STANDARD_OUTPUT_URLS` 开启才默认开启。
 - `SLOW_LOG_THRESHOLD_MS`
   默认 `100000`；`0` 表示关闭慢请求日志
-- `PROXY_SPECIAL_UPSTREAM_URLS`
-  默认开启；影响 Markdown / `aiapidev` 特殊上游结果，以及 OpenAI 图片结果中
-  `tianyue.xyz` 及其子域的 URL 是否包装公共代理前缀
 - `ENABLE_IMAGE_COMPRESSION`
   默认关闭；开启后，响应侧 PNG 图片超过 `15MiB` 时会尝试转成
   `4:4:4 / quality=97` 的 JPEG，以降低上传图片或返回 base64 的体积。
@@ -208,25 +130,9 @@ export MALLOC_CONF="background_thread:true,dirty_decay_ms:100,muzzy_decay_ms:100
 - `IMAGE_FETCH_EXTERNAL_PROXY_DOMAINS`
   命中时改走外部代理抓图
   响应侧按 URL 拉图转 base64 时，单张图片默认最大 `35MiB`
-- `OPENAI_IMAGE_B64_JSON_UPSTREAM_DOMAINS`
-  逗号分隔；仅 `POST /v1/images/generations` 使用。默认不改写
-  `response_format`，保持原请求；只有当上游 `baseUrl` host 命中该列表时，才会把
-  `response_format=url` 强制改写成 `b64_json`
-  - 普通值按 host 精确匹配，例如 `api.example.com`
-  - 前导点值按子域后缀匹配，例如 `.example.com` 只匹配
-    `a.example.com`，不匹配根域 `example.com`
-- `OPENAI_IMAGE_EDITS_UPSTREAM_DOMAINS`
-  逗号分隔；仅 `POST /v1/images/generations` 使用。默认
-  `happyapi.org,www.happyapi.org,sub1.yfeng.wang`。当上游 `baseUrl` host 命中该列表，且请求体包含
-  `image`、`images` 或 `reference_images` 参考图数组时，代理会把上游请求改发到
-  `/v1/images/edits`，并以 multipart/form-data 发送图片
-  - 普通值按 host 精确匹配，例如 `api.example.com`
-  - 前导点值按子域后缀匹配，例如 `.example.com` 只匹配
-    `a.example.com`，不匹配根域 `example.com`
 - `ENABLE_REQUEST_IMAGE_WEBP_OPTIMIZATION`
   默认关闭；开启后，标准链路请求侧按 URL 拉图时，单张图片默认最大 `20MiB`；
-  若抓到的 PNG 大于 `10MiB`，会先尝试无损转成 `image/webp` 再发往真实上游，
-  并把这版字节写入请求侧缓存
+  若抓到的 PNG 大于 `10MiB`，会先尝试无损转成 `image/webp`，并将转换结果写入请求侧缓存。
 - `INLINE_DATA_URL_CACHE_DIR`
   非空时启用请求侧磁盘缓存
 - `INLINE_DATA_URL_CACHE_TTL_MS`
@@ -241,13 +147,6 @@ export MALLOC_CONF="background_thread:true,dirty_decay_ms:100,muzzy_decay_ms:100
   默认 `90000`
 - `INLINE_DATA_URL_BACKGROUND_FETCH_MAX_INFLIGHT`
   默认 `128`
-
-默认 allowlist：
-
-- `ai.kefan.cn`
-- `uguu.se`
-- `.uguu.se`
-- `.aitohumanize.com`
 
 ### `output=url`
 
@@ -284,7 +183,7 @@ export MALLOC_CONF="background_thread:true,dirty_decay_ms:100,muzzy_decay_ms:100
 ### 转存桶
 
 `OBJECT_STORAGE_PROVIDER` 为所有转存桶上传选择供应商。默认 `r2`，也可以设置为 `oss`。
-DouDou 和 AI666 的固定比例 2K 图片，以及 Mikoto `seedream-5.5` 指定 `size` 的图片，在所有 `IMAGE_HOST_MODE` 模式下都上传到所选的桶。
+部分图片处理模式需要将成品写入转存桶，请提前配置桶和写入权限。
 
 #### Cloudflare R2
 
@@ -311,98 +210,21 @@ DouDou 和 AI666 的固定比例 2K 图片，以及 Mikoto `seedream-5.5` 指定
 
 - 代理前缀解析优先级：
   `EXTERNAL_IMAGE_PROXY_PREFIX` > `${PUBLIC_BASE_URL}/proxy/image?url=`
-- `POST /v1/images/generations` 成功响应兼容两类上游返回：
-  - `data[].b64_json`：代理会解码并上传，再返回最终 URL
-  - `data[].url`：代理默认直接复用该 URL；仅当
-    `OPENAI_IMAGE_UPSTREAM_URL_PROXY_PREFIX` 非空时，才会包装专用代理前缀；
-    该专用前缀为空时，`tianyue.xyz` 及其子域的 URL 在
-    `PROXY_SPECIAL_UPSTREAM_URLS=true` 时使用公共代理前缀，目标 URL 会编码
-- `POST /v1/images/generations` 请求默认保留原始 `response_format`
-  - 未命中 `OPENAI_IMAGE_B64_JSON_UPSTREAM_DOMAINS` 时，`url` 会原样发给上游
-  - 命中后，代理才会把 `url` 改写为 `b64_json`
-  - `sub1.yfeng.wang` 的 GPT Image 文生图请求以 JSON 发往 `/v1/images/generations`，省略 `response_format`
-- 上游 host 为 `api.tianyue.xyz` 时，`POST /v1/images/generations` 将
-  `seedream-5-pro` 按 `size=1K/2K`（大小写均可）改写为
-  `seedream-5-pro-1K/2K`；缺失或其他 `size` 保持模型不变。
-  `seedream-5.5` 固定改写为 `seedream-5.5-2K`，不依赖 `size`；已有上游模型名保持不变。
-  参考图字段 `image`、`images`、`reference_images` 合并后统一发送为 `images`，
-  未传参考图时不添加该字段。本层默认最多接受 10 张参考图。
-- 上游 host 为 `api.mikoto.vip` 时，[Mikoto Seedream 5.5](docs/mai-token-seedream55.md#mikoto-普通版与自定义尺寸)
-  将 `size=2K` 和 `aspect_ratio` 按下方共享尺寸表转为像素，手填宽高按原尺寸提交。两种请求均支持最多 6 张参考图。
-  若 NewAPI 映射后的模型为 `seedream-5.5`，代理从 `oss.mikoto.vip` 下载原图，按请求尺寸居中裁切、等比缩放后转存为 PNG。
-  `seedream-5.5-b` 等后缀模型沿用上游链接。未传 `size` 的原生请求继续直通。
-- 上游 host 为 `us.ai666.live` 且模型以 `seedream-` 或 `doubao-seedream-` 开头时，
-  以 JSON 发送到 `/v1/images/generations`，`response_format` 为 `url`。
-  此规则优先于 `OPENAI_IMAGE_EDITS_UPSTREAM_DOMAINS` 和 `OPENAI_IMAGE_B64_JSON_UPSTREAM_DOMAINS`。
-- 上游 host 为 `us.ai666.live` 且模型为 `seedream-5.5` 时，复用同步图片接口：
-  `size=1K/2K` 改为上游 `resolution`，参考图合并为 `images`，最多 10 张。
-  2K 固定比例按下方共享尺寸表发送像素 `size`，出图后校准为对应的 PNG 尺寸并上传转存桶。
-- 上游 host 为 `888api.xin` 且模型为 `seedream-5.5` 时，文生图和参考图均同步提交到 JSON
-  `/v1/images/generations`。代理将 `aspect_ratio` 换算为 2K 像素尺寸，最多接受 10 张 HTTPS 参考图。
-- 上游 host 为 `api.youzan666.vip` 时，[有米图片适配](docs/youzan-images.md)将普通版 `seedream-5.5` 和 Gemini `gemini-nano-banana-3` 的档位、比例和参考图转为 `quality`、`aspectRatio` 和 `referenceUrls`，固定向 Images 请求单张 URL。
-- 上游 host 为 `dou.7887.mom` 且模型为 `seedream-5.5` 时，提交 JSON 到
-  `/v1/images/generations`，固定请求 `quality=2K`，传递 `aspect_ratio`，最多接受 10 张参考图并统一为 `images`。
-  异步任务通过 `GET /v1/images/{id}` 等待完成。对下方 888API 尺寸表涵盖的八个固定比例，
-  代理按表等比缩放并居中裁切成 PNG，直接上传转存桶，再通过 `data[].url` 返回成品地址。
-  这些比例在提交任务前校验转存桶配置。表外比例直接返回上游图片地址。
-- 其余 `POST /v1/images/generations` 请求包含参考图时，若上游 host 命中
-  `OPENAI_IMAGE_EDITS_UPSTREAM_DOMAINS`，上游路径会改为 `/v1/images/edits`
-  并转为 multipart；参考图字段兼容 `image`、`images`、`reference_images`
-  - `sub1.yfeng.wang` 的编辑表单省略 `response_format`，单张图用 `image`，多张图各用一个 `image[]`
-- `aiapidev` / Markdown 特殊上游结果受 `PROXY_SPECIAL_UPSTREAM_URLS` 控制
+- `POST /v1/images/generations` 的图片地址可从响应的 `data[].url` 读取。
 - 标准 `output=url` 链路在上传失败时保留原始 base64。
 
 ## 示例
 
-### AI666 Seedream 5.5
+### OpenAI 兼容图片生成
 
-按请求选择渠道，使用现有的 `baseUrl|apiKey` 请求头格式：
-
-```bash
-curl --fail-with-body --silent --show-error \
-  -H 'Authorization: Bearer https://us.ai666.live|YOUR_API_KEY' \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"seedream-5.5","prompt":"同一主体，明亮的自然光","size":"2K","aspect_ratio":"3:2","n":1,"image":["https://images.example/reference.png"],"response_format":"url"}' \
-  'http://127.0.0.1:8787/v1/images/generations'
-```
-
-也可用 `UPSTREAM_BASE_URL=https://us.ai666.live` 和 `UPSTREAM_API_KEY` 设置默认上游。
-文生图可省略参考图或传空数组；`image`、`images`、`reference_images` 只接受 HTTP(S) URL 数组。
-清晰度优先级依次为 `resolution`、`size=1K/2K`、`output_resolution`。传入的像素或比例格式 `size` 原样保留。
-未提供原生 `size` 的 2K 请求按 `aspect_ratio` 查共享尺寸表，缺省比例取 `1:1`。
-该模型只支持 1K、2K，且每次只返回一张图。`seed`、`watermark` 等未在 [上游图片文档](https://us.ai666.live/docs#image)承诺的字段不保证生效。
-成功时返回 `created`、`data[].url` 和固定兼容 `usage`。
-匹配共享尺寸表的 2K 请求在提交前校验转存桶配置，`data[].url` 返回对齐后的成品地址。1K 和表外尺寸沿用原有交付规则。
-
-### 888API Seedream 5.5
-
-按请求选择 888API 时，使用现有的 `baseUrl|apiKey` 格式。
+将 `demo` 替换为部署环境中可用的模型名。文生图可以省略参考图。
 
 ```bash
 curl --fail-with-body --silent --show-error \
-  -H 'Authorization: Bearer https://888api.xin|YOUR_API_KEY' \
   -H 'Content-Type: application/json' \
-  -d '{"model":"seedream-5.5","prompt":"同一主体，明亮的自然光","size":"2K","aspect_ratio":"3:2","n":1,"image":["https://images.example/reference.png"],"watermark":false,"response_format":"url"}' \
+  -d '{"model":"demo","prompt":"自然光下的一束白色郁金香","n":1,"response_format":"url"}' \
   'http://127.0.0.1:8787/v1/images/generations'
 ```
-
-也可用 `UPSTREAM_BASE_URL=https://888api.xin` 和 `UPSTREAM_API_KEY` 设置默认上游。
-`size=1K/2K` 均输出 2K，省略 `size` 和 `aspect_ratio` 时输出 `2048x2048`。也可直接传表中的 `size`，同时提供的 `aspect_ratio` 须与之对应。
-
-| `aspect_ratio` | 上游 `size` |
-| --- | --- |
-| `1:1` | `2048x2048` |
-| `3:4` | `1728x2304` |
-| `16:9` | `2560x1440` |
-| `4:3` | `2304x1728` |
-| `9:16` | `1440x2560` |
-| `2:3` | `1664x2496` |
-| `3:2` | `2496x1664` |
-| `21:9` | `3024x1296` |
-
-代理会合并 `reference_images`、`images` 和 `image` 中的 HTTPS URL，最多 10 张。文生图可省略参考图或传空数组。
-每次生成一张，兼容客户端的 `watermark:false` 和 `resolution`、`output_resolution` 的 `1K/2K` 档位写法。
-`background` 和 `output_format` 原样转发，成功响应沿用 `created`、`data[].url` 和兼容 `usage`。[888API 渠道文档](https://888api.xin/docs#seedream-5.5)
 
 ### base64 模式
 
@@ -457,86 +279,15 @@ export OSS_ACCESS_KEY_SECRET="replace-me"
 export OSS_PUBLIC_BASE_URL="https://img.example.com"
 ```
 
-### `aiapidev` 特殊兼容
-
-- 当请求头里的上游地址是 `https://www.aiapipro.vip` 时，代理会走专用分支：
-  - `gemini-3-pro-image-preview -> nanobananapro-qyj`
-  - `gemini-3.1-flash-image-preview -> nano-banana-2-1-25`
-  - `gemini-3-pro-image-preview-as -> nanobananapro-qyj`
-  - `gemini-3.1-flash-image-preview-as -> nano-banana-2-1-25`
-  - `gemini-nano-banana-2.1 -> nano-banana-2-1-25`
-  - 请求体里的图片 URL 会从 `inlineData` 改写成 `file_data.file_uri`
-  - 创建任务后会同步轮询 `/v1beta/tasks/{requestId}`，直到成功、失败或总超时（当前硬编码 `450s`）
-  - 轮询遇到网络错误或 `408/425/429/500/502/503/504` 会按 1 秒间隔重试；连续失败 5 次会提前返回最后一次错误
-- 成功结果会统一改写回 Gemini 风格响应。
-- 若 `output=url` 开启，返回 URL 风格 `inlineData.data`；否则会下载结果图并转成 base64。
-- 该上游不提供真实 token 统计，但部分下游网关依赖 `usageMetadata` 触发按次计费，因此这里会返回**稳定占位值**：
-  - `promptTokenCount = 1024`
-  - `candidatesTokenCount = 1024`
-  - `totalTokenCount = 2048`
-- 这组值**不是上游真实计费数据**，只用于兼容下游按次计费触发逻辑，不能拿来做 token 对账。
-
 ## 错误返回与排障
 
-### 上游违规错误短期拦截缓存
+### 请求被拦截
 
-代理会短期缓存明确的上游违规错误，避免下游重试机制反复请求同一违规内容。
+内容策略拦截会返回 HTTP `451`。代理默认缓存明确的拦截结果 5 分钟。请检查请求内容后再试。
 
-默认行为：
+### 错误信息
 
-- `UPSTREAM_BLOCK_CACHE_TTL_MS=300000`，即 5 分钟。
-- `UPSTREAM_BLOCK_CACHE_MAX_ENTRIES=1024`。
-- 设置任一值为 `0` 会关闭缓存，首次命中违规规则时仍返回 HTTP `451`。
-- 缓存 key 为请求路径、上游 base URL 和规范化请求体摘要，不包含 API key。
-- 上游错误状态为 `400`、`500` 或 `502` 时，代理会识别以下违规提示并返回 HTTP `451`。
-  - `content blocked`
-  - `image_unsafe`
-  - `Upstream moderation triggered`
-  - `请求无法用于生成图像`、`不符合安全策略`
-  - 版权拒绝，例如「素材版权违规」「侵犯他人版权」或「可能涉及受版权保护的形象」。代理按错误消息中的短语匹配，支持不同的报错前缀和结尾建议。
-
-缓存命中时，代理返回首次错误的 status、content-type 和 body，不再请求上游。
-admin 日志的 `errorDetail` 会包含 `upstream_block_cache_hit:<reason>`。
-
-- **标准链路的上游 JSON 错误会补齐元信息**
-  - 对**标准链路**（非 `aiapidev` 分支），如果上游返回非 `2xx` 且响应体是 JSON，
-    并且包含 `error` 对象，代理会尽量保留上游 `error.message` 等原始语义。
-  - 同时会补齐稳定元信息：
-    - `error.code`
-    - `error.source = upstream`
-    - `error.stage = upstream_response`
-    - `error.kind = upstream_error`
-  - 如果上游返回的不是 JSON，当前仍按原始响应体透传，不强行改写。
-  - `aiapidev` 目前**不承诺**这一组元信息总是存在：create 非 `2xx`、轮询非重试型
-    非 `2xx`、以及连续重试后返回的最后一次 poll 错误，当前仍按原始上游响应透传。
-
-- **代理本层错误以结构化 JSON 为主，但 `aiapidev` 仍有例外**
-  - 下述结构化格式当前已用于标准链路，以及部分 `aiapidev` 代理侧错误：
-
-```json
-{
-  "error": {
-    "code": 502,
-    "message": "failed to read upstream response body",
-    "source": "proxy",
-    "stage": "read_upstream_body",
-    "kind": "body_truncated"
-  }
-}
-```
-
-  - 当前已覆盖的典型本层错误包括：
-    - 标准链路上的请求 JSON 非法
-    - 标准链路读取上游响应体失败
-    - `aiapidev` create / poll 响应 JSON 解析失败
-    - `aiapidev` 轮询总超时
-  - `aiapidev` 目前仍有一批代理侧失败只返回 `error.code` 和 `error.message`，
-    例如：
-    - `aiapidev` 分支上的请求 JSON 非法
-    - `build_upstream_url` 失败
-    - create 成功后响应缺少 `requestId`
-    - 轮询阶段连续传输失败后直接返回最后一次错误
-    - task 终态失败、结果归一化失败、最终编码失败等 `502`
+先查看 HTTP 状态码和 `error.message`。如果响应还包含 `error.source`、`error.stage` 和 `error.kind`，可用这些字段定位失败阶段和原因。
 
 - **Gemini 和 OpenAI 图片编辑请求中的参考图下载失败**
 
@@ -545,7 +296,7 @@ admin 日志的 `errorDetail` 会包含 `upstream_block_cache_hit:<reason>`。
   `error.message` 可以直接展示给用户，例如「第 2 张参考图不存在或链接已失效（HTTP 404），请重新上传图片后再试」。
   Gemini 按 `inlineData` 中的图片顺序从 1 开始编号，包含标注为 `image/*` 的 Base64 图片，跳过标注为音频等其他类型的文件。
   未标注类型的 HTTP(S) 链接按图片处理。重复链接只下载一次，报错指向首次出现的位置。
-  OpenAI 请求转为 `/v1/images/edits` 时，按 `image`、`images`、`reference_images` 的顺序合并数组，从 1 开始编号。
+  OpenAI 图片编辑请求按 `image`、`images`、`reference_images` 的顺序合并数组，从 1 开始编号。
 
   | `error.kind` | 原因 | 建议操作 |
   | --- | --- | --- |
@@ -558,23 +309,10 @@ admin 日志的 `errorDetail` 会包含 `upstream_block_cache_hit:<reason>`。
   | `image_service_unavailable` | 图床暂时不可用 | 稍后重试 |
   | `image_download_failed` | 其他下载错误 | 根据提示检查链接或重试 |
 
-  Mai Token NB3 高清放大保留原有的 `image_download_failed` 类型，具体原因和操作见 `error.message`。
+### 管理日志
 
-- **admin 日志会补充诊断字段**
-  - `/admin/api/logs` 中每条日志现在会额外记录：
-    - `errorSource`
-    - `errorStage`
-    - `errorKind`
-    - `errorMessage`
-    - `errorDetail`
-    - `upstreamStatusCode`
-    - `upstreamErrorBody`
-  - 其中：
-    - `errorDetail` 主要用于记录代理内部原始错误细节，便于排障，不承诺对下游稳定。
-    - `upstreamStatusCode` 和 `upstreamErrorBody` 只会在 `source=upstream` 时填充。
-    - 因此这两个字段在**标准链路**的结构化上游错误里最稳定；`aiapidev` 原样透传
-      或只返回 `{code,message}` 的场景下，当前不能保证一定可用。
-  - `/admin/logs` 详情页也会显示这些字段，便于区分到底是上游业务错误，还是代理链路自己的错误。
+启用管理功能后，可在 `/admin/logs` 查看请求详情，或通过 `/admin/api/logs` 读取日志。
+排障时可查看 `errorSource`、`errorStage`、`errorKind` 和 `errorMessage`。`errorDetail` 仅供内部诊断。
 
 ## 验证
 
@@ -590,19 +328,10 @@ admin 日志的 `errorDetail` 会包含 `upstream_block_cache_hit:<reason>`。
 sed -n '1,240p' docs/plans/2026-04-09-generate-content-memory-redesign-benchmark-notes.md
 ```
 
-跑 Docker 压测脚本：
+### Docker 压测
 
-```bash
-python3 scripts/benchmark_docker_mock_upstream.py \
-  --image rust-sync-proxy:jemalloc-test \
-  --output-mode url \
-  --image-url "https://example.com/7mb-a.png" \
-  --image-url "https://example.com/7mb-b.png" \
-  --image-url "https://example.com/7mb-c.png" \
-  --concurrency 2 \
-  --total-requests 4 \
-  --cooldown-seconds 30
-```
+先按 [Docker](#docker) 一节构建镜像。在 [scripts](scripts/) 目录下运行 Docker 压测脚本，使用 `--image rust-sync-proxy:local` 指定镜像，传入三个 `--image-url` 参数。
+例如，设置 `--concurrency 2 --total-requests 4 --cooldown-seconds 30`，以并发数 2 发送 4 个请求，结束后再采样 30 秒。
 
 四组图片重路径样本可以直接用这两个开关组合：
 
@@ -620,8 +349,7 @@ python3 scripts/benchmark_docker_mock_upstream.py \
 - Docker 里跑 `rust-sync-proxy`
 - 通过宿主机的 `docker top` 采集 `rust-sync-proxy` 进程的 RSS，单位为 KiB
 - 请求侧使用 3 个真实图片 URL
-- 上游使用本地 mock
-- mock 上游每次返回 1 张约 `20MB` 的 base64 图片
+- 本地模拟服务默认每次返回 1 张约 `20 MiB` 的 base64 图片
 - `output=url` 上传继续走真实图床链路
 
 压测结果会落到 `benchmark-output/<timestamp>/`，包含：
@@ -635,13 +363,13 @@ python3 scripts/benchmark_docker_mock_upstream.py \
 
 其中 benchmark 现在会顺序跑两轮同样的请求：
 
-- `direct`：直打本地 mock upstream
+- `direct`：直接请求本地模拟服务
 - `proxy`：经过 `rust-sync-proxy`
 
 `summary.json` 会额外给出这三个对照字段：
 
 - `direct_total_ms`
-  - 直连上游成功请求的平均总耗时
+  - 直连模拟服务时成功请求的平均总耗时
 - `proxy_total_ms`
   - 经过代理成功请求的平均总耗时
 - `proxy_overhead_ms`
@@ -695,26 +423,11 @@ GO_IMPL_ROOT=/path/to/go-implementation \
 docker build -t rust-sync-proxy:local .
 ```
 
-一条命令跑 Docker 回归：
-
-```bash
-export AIAPIDEV_TEST_KEY="sk_xxx"
-python3 scripts/docker_aiapidev_regression.py --image rust-sync-proxy:local
-```
-
-这条脚本会依次验证：
-
-- 标准 `output=url` 容器链路
-- `aiapidev + output=url`
-- `aiapidev + base64`
-- `aiapidev` 坏图源失败场景
-
-运行容器：
+按[快速开始](#快速开始)准备配置文件后运行容器。
 
 ```bash
 docker run --rm -p 8787:8787 \
-  -e UPSTREAM_BASE_URL="https://magic666.top" \
-  -e UPSTREAM_API_KEY="your-upstream-key" \
+  --env-file "$HOME/.rust-sync-proxy.env" \
   rust-sync-proxy:local
 ```
 
@@ -722,8 +435,7 @@ docker run --rm -p 8787:8787 \
 
 ```bash
 docker run --rm -p 8787:8787 \
-  -e UPSTREAM_BASE_URL="https://magic666.top" \
-  -e UPSTREAM_API_KEY="your-upstream-key" \
+  --env-file "$HOME/.rust-sync-proxy.env" \
   -e MALLOC_CONF="background_thread:true,dirty_decay_ms:100,muzzy_decay_ms:100" \
   rust-sync-proxy:local
 ```
@@ -732,8 +444,7 @@ docker run --rm -p 8787:8787 \
 
 ```bash
 docker run --rm -p 8787:8787 \
-  -e UPSTREAM_BASE_URL="https://magic666.top" \
-  -e UPSTREAM_API_KEY="your-upstream-key" \
+  --env-file "$HOME/.rust-sync-proxy.env" \
   -e IMAGE_HOST_MODE="r2" \
   -e R2_ENDPOINT="https://<accountid>.r2.cloudflarestorage.com" \
   -e R2_BUCKET="images" \
