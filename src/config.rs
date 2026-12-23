@@ -205,6 +205,7 @@ pub struct Config {
     pub image_compression_jpeg_quality: u8,
     pub admin_password: String,
     pub image_fetch_timeout: Duration,
+    pub youzan_image_transfer_timeout: Duration,
     pub image_tls_handshake_timeout: Duration,
     pub image_fetch_insecure_skip_verify: bool,
     pub image_fetch_external_proxy_domains: Vec<String>,
@@ -382,6 +383,10 @@ impl Config {
                 .map(parse_optional_string_with_disabled)
                 .unwrap_or_default(),
             image_fetch_timeout: Duration::from_millis(image_fetch_timeout_ms_raw),
+            youzan_image_transfer_timeout: Duration::from_millis(parse_positive_u64_with_default(
+                env_map.get("YOUZAN_IMAGE_TRANSFER_TIMEOUT_MS"),
+                image_fetch_timeout_ms_raw,
+            )),
             image_tls_handshake_timeout: Duration::from_millis(parse_positive_u64_with_default(
                 env_map.get("IMAGE_TLS_HANDSHAKE_TIMEOUT_MS"),
                 DEFAULT_IMAGE_TLS_HANDSHAKE_TIMEOUT_MS,

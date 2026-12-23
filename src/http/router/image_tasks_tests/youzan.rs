@@ -1,9 +1,12 @@
 use super::*;
+use base64::Engine as _;
 
 const GEMINI: &str = "/v1beta/models/gemini-nano-banana-3:generateContent";
 const IMAGES: &str = "/v1/images/generations";
 const URL: &str = "https://cdn.example/output.png?sig=a%2Bb&expires=123";
 const KEY: &str = "selected-youzan-key";
+const RESULT_PATH: &str = "/output.jpg?sig=private%2Bsignature";
+const R2_BASE_URL: &str = "https://bucket.images.test";
 
 fn request(h: &Harness, path: &str, body: Value) -> reqwest::RequestBuilder {
     let token = format!("http://api.youzan666.vip:{}/v1/|{KEY}", h.upstream_port);
@@ -26,6 +29,37 @@ fn success() -> MockReply {
     MockReply::json(json!({"created": 123, "data": [{"url": URL}]}))
 }
 
+fn configure_r2(cfg: &mut Config) {
+    cfg.r2_endpoint = cfg
+        .legacy_uguu_upload_url
+        .strip_suffix("/upload/uguu")
+        .unwrap()
+        .into();
+    cfg.r2_bucket = "youzan-results".into();
+    cfg.r2_access_key_id = "mock-r2-key".into();
+    cfg.r2_secret_access_key = "mock-r2-secret".into();
+    cfg.r2_public_base_url = R2_BASE_URL.into();
+    cfg.proxy_r2_output_urls = false;
+}
+
+fn result_png() -> Vec<u8> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 3)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    png.into_inner()
+}
+
+async fn mock_transfer(h: &Harness, upload: MockReply) -> String {
+    let url = format!("http://{TEST_CDN_HOST}:{}{RESULT_PATH}", h.upstream_port);
+    h.mock.replies.lock().await.extend([
+        MockReply::json(json!({"created": 123, "data": [{"url": url}]})),
+        MockReply::image("image/jpeg", result_png()),
+        upload,
+    ]);
+    url
+}
+
 fn assert_submit(sent: &CapturedRequest, expected: Value) {
     assert_eq!(sent.method, "POST");
     assert_eq!(sent.uri, IMAGES);
@@ -34,9 +68,38 @@ fn assert_submit(sent: &CapturedRequest, expected: Value) {
     assert_eq!(sent.body, expected);
 }
 
+fn assert_bucket_transfer(sent: &[CapturedRequest]) -> String {
+    let [submit, download, upload] = sent else {
+        panic!("expected one generation, download and upload, got {sent:?}");
+    };
+    assert_eq!(submit.method, "POST");
+    assert_eq!(submit.uri, IMAGES);
+    assert_eq!(download.method, "GET");
+    assert_eq!(download.uri, RESULT_PATH);
+    assert!(!download.headers.contains_key(AUTHORIZATION));
+    assert!(!download.headers.contains_key("x-goog-api-key"));
+    assert_eq!(upload.method, "PUT");
+    assert_eq!(upload.headers[CONTENT_TYPE], "image/png");
+    assert!(
+        upload.headers[AUTHORIZATION]
+            .to_str()
+            .unwrap()
+            .starts_with("AWS4-HMAC-SHA256 Credential=mock-r2-key/")
+    );
+    assert_eq!(upload.put_body.as_deref(), Some(result_png().as_slice()));
+    let key = upload.uri.strip_prefix("/youzan-results/").unwrap();
+    assert!(key.ends_with(".png"), "{key}");
+    format!("{R2_BASE_URL}/{key}")
+}
+
 #[tokio::test]
 async fn seedream_rewrites_client_request_and_returns_openai_url() {
-    let h = Harness::new(vec![success()]).await;
+    let h = Harness::with_config(vec![], |cfg| {
+        configure_r2(cfg);
+        cfg.proxy_r2_output_urls = true;
+    })
+    .await;
+    mock_transfer(&h, MockReply::json(json!({}))).await;
     let refs = [
         "https://img.example/a.png?a=1%2B2",
         "https://img.example/b.jpg",
@@ -52,11 +115,12 @@ async fn seedream_rewrites_client_request_and_returns_openai_url() {
         .json()
         .await
         .unwrap();
-    assert_eq!(result["data"], json!([{"url": proxy_url(URL)}]), "{result}");
+    let sent = h.mock.requests.lock().await;
+    let url = assert_bucket_transfer(&sent);
+    let url = crate::upload::wrap_external_proxy_url(EXTERNAL_PROXY_PREFIX, &url);
+    assert_eq!(result["data"], json!([{"url": url}]), "{result}");
     assert_eq!(result["created"], 123);
     assert_eq!(result["usage"]["total_tokens"], 2048);
-    let sent = h.mock.requests.lock().await;
-    assert_eq!(sent.len(), 1);
     assert_submit(
         &sent[0],
         json!({
@@ -68,22 +132,17 @@ async fn seedream_rewrites_client_request_and_returns_openai_url() {
 
 #[tokio::test]
 async fn nb3_rewrites_all_tiers_and_returns_gemini_url() {
-    let h = Harness::with_config(vec![], |cfg| cfg.proxy_special_upstream_urls = false).await;
-    let url = format!(
-        "http://{TEST_CDN_HOST}:{}/output.png?sig=a%2Bb",
-        h.upstream_port
-    );
-    h.mock
-        .replies
-        .lock()
-        .await
-        .extend(vec![MockReply::json(json!({"data": [{"url": url}]})); 3]);
-    let refs = ["https://img.example/2.png", "https://img.example/1.png"];
+    let h = Harness::with_config(vec![], configure_r2).await;
+    let refs = [
+        "https://img.example/2.jpg?sig=a%2Bb",
+        "https://img.example/1.jpg?sig=c%2Bd",
+    ];
     for (size, generation_key, image_key) in [
         ("1K", "generationConfig", "imageConfig"),
         ("2K", "generationConfig", "image_config"),
         ("4K", "generation_config", "imageConfig"),
     ] {
+        mock_transfer(&h, MockReply::json(json!({}))).await;
         let mut body = json!({
             "contents": [{"role": "user", "parts": [{"text": "产品摄影"}]}],
             (generation_key): {"responseModalities": ["IMAGE"],
@@ -93,10 +152,15 @@ async fn nb3_rewrites_all_tiers_and_returns_gemini_url() {
             "model": "o-nano-banana-3", "prompt": "产品摄影", "n": 1,
             "quality": size, "aspectRatio": "4:5", "response_format": "url"
         });
+        if size == "2K" {
+            body[generation_key]["thinking_config"] = json!({"thinking_level": "HIGH"});
+        }
         if size == "4K" {
+            body[generation_key]["thinkingConfig"] = json!({"thinkingLevel": "MEDIUM"});
+            body[generation_key][image_key]["background"] = json!("AUTO");
             let parts = body["contents"][0]["parts"].as_array_mut().unwrap();
             for url in refs {
-                parts.push(json!({"inlineData": {"mimeType": "image/png", "data": url}}));
+                parts.push(json!({"inlineData": {"mimeType": "image/jpeg", "data": url}}));
             }
             outbound["referenceUrls"] = json!(refs);
         }
@@ -109,13 +173,13 @@ async fn nb3_rewrites_all_tiers_and_returns_gemini_url() {
             .unwrap();
         let candidate = &result["candidates"][0];
         assert_eq!(candidate["finishReason"], "STOP", "{result}");
+        let sent = std::mem::take(&mut *h.mock.requests.lock().await);
+        let url = assert_bucket_transfer(&sent);
         assert_eq!(
             candidate["content"]["parts"][0]["inlineData"],
             json!({"mimeType": "image/png", "data": url})
         );
         assert!(result["usageMetadata"]["totalTokenCount"].as_u64().unwrap() > 0);
-        let sent = std::mem::take(&mut *h.mock.requests.lock().await);
-        assert_eq!(sent.len(), 1);
         assert_submit(&sent[0], outbound);
     }
     let logs: Value = h
@@ -135,7 +199,7 @@ async fn nb3_rewrites_all_tiers_and_returns_gemini_url() {
 
 #[tokio::test]
 async fn client_defaults_are_removed_before_the_single_image_submit() {
-    let h = Harness::new(vec![success(); 4]).await;
+    let h = Harness::with_config(vec![], configure_r2).await;
     let seedream = json!({
         "model": "seedream-5.5", "prompt": "产品摄影", "size": "2K",
         "n": "1", "watermark": "false", "stream": 0
@@ -153,10 +217,11 @@ async fn client_defaults_are_removed_before_the_single_image_submit() {
         (GEMINI, nb3, "o-nano-banana-3"),
         (GEMINI, snake, "o-nano-banana-3"),
     ] {
+        mock_transfer(&h, MockReply::json(json!({}))).await;
         let response = request(&h, path, body).send().await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let sent = std::mem::take(&mut *h.mock.requests.lock().await);
-        assert_eq!(sent.len(), 1);
+        assert_bucket_transfer(&sent);
         assert_submit(
             &sent[0],
             json!({
@@ -211,7 +276,7 @@ async fn unsupported_combinations_are_retryable_before_any_io() {
 
 #[tokio::test]
 async fn reference_limits_are_inclusive_and_all_references_are_checked_before_submit() {
-    let h = Harness::new(vec![success(); 2]).await;
+    let h = Harness::with_config(vec![], configure_r2).await;
     let urls: Vec<_> = (0..15)
         .map(|i| format!("https://img.example/{i}.jpg"))
         .collect();
@@ -234,9 +299,10 @@ async fn reference_limits_are_inclusive_and_all_references_are_checked_before_su
             if count > limit {
                 assert_retry(req).await;
             } else {
+                mock_transfer(&h, MockReply::json(json!({}))).await;
                 assert_eq!(req.send().await.unwrap().status(), StatusCode::OK);
                 let sent = std::mem::take(&mut *h.mock.requests.lock().await);
-                assert_eq!(sent.len(), 1);
+                assert_bucket_transfer(&sent);
                 assert_eq!(sent[0].body["referenceUrls"], json!(urls[..limit]));
                 assert_eq!(sent[0].body["quality"], "1K");
                 assert_eq!(
@@ -255,7 +321,7 @@ async fn nb3_must_not_drop_unsupported_options_or_non_image_inputs() {
     for field in [
         json!({"candidateCount": 2}),
         json!({"candidate_count": "2"}),
-        json!({"thinkingConfig": {"thinkingLevel": "HIGH"}}),
+        json!({"thinkingConfig": {"thinkingLevel": "HIGH", "includeThoughts": true}}),
         json!({"responseModalities": ["TEXT"]}),
         json!({"seed": 0}),
     ] {
@@ -294,14 +360,17 @@ async fn assert_retry(req: reqwest::RequestBuilder) {
 
 #[tokio::test]
 async fn failed_delivery_and_upstream_errors_never_rebill_or_leak_the_token() {
-    let h = Harness::new(vec![
-        MockReply::json(json!({"data": [{"url": "file:///untrusted.png"}]})),
-        MockReply::json(json!({"data": [{"url": URL}, {"url": URL}]})),
-        MockReply::status(
-            StatusCode::TOO_MANY_REQUESTS,
-            json!({"error":{"message": format!("busy {KEY}")}}),
-        ),
-    ])
+    let h = Harness::with_config(
+        vec![
+            MockReply::json(json!({"data": [{"url": "file:///untrusted.png"}]})),
+            MockReply::json(json!({"data": [{"url": URL}, {"url": URL}]})),
+            MockReply::status(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"error":{"message": format!("busy {KEY}")}}),
+            ),
+        ],
+        configure_r2,
+    )
     .await;
     for (path, status) in [
         (IMAGES, StatusCode::BAD_GATEWAY),
@@ -342,6 +411,7 @@ async fn failed_delivery_and_upstream_errors_never_rebill_or_leak_the_token() {
     let error: Value = res.json().await.unwrap();
     assert_eq!(error["error"]["stage"], "youzan_nb3_deliver");
     assert_eq!(error["error"]["kind"], "image_download_failed");
+    assert!(!error.to_string().contains("sig=private"));
     let sent = h.mock.requests.lock().await;
     assert_eq!(sent.len(), 5);
     assert!(
@@ -352,6 +422,181 @@ async fn failed_delivery_and_upstream_errors_never_rebill_or_leak_the_token() {
     assert_eq!(sent[4].method, "GET");
     assert!(!sent[4].headers.contains_key(AUTHORIZATION));
     assert!(!sent[4].headers.contains_key("x-goog-api-key"));
+}
+
+#[tokio::test]
+async fn nb3_stores_the_image_even_when_returning_base64() {
+    let h = Harness::with_config(vec![], configure_r2).await;
+    mock_transfer(&h, MockReply::json(json!({}))).await;
+    let result: Value = request(&h, GEMINI, gemini(json!({})))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(result_png());
+    assert_eq!(
+        result["candidates"][0]["content"]["parts"][0]["inlineData"],
+        json!({"mimeType": "image/png", "data": encoded})
+    );
+    assert_bucket_transfer(&h.mock.requests.lock().await);
+}
+
+#[tokio::test]
+async fn missing_r2_config_only_blocks_base64_delivery() {
+    let h = Harness::new(vec![success(); 2]).await;
+    for (path, body, result_path) in [
+        (
+            IMAGES,
+            json!({"model": "seedream-5.5", "prompt": "产品摄影"}),
+            "/data/0/url",
+        ),
+        (
+            GEMINI,
+            gemini(json!({"output": "url"})),
+            "/candidates/0/content/parts/0/inlineData/data",
+        ),
+    ] {
+        let response = request(&h, path, body).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let result: Value = response.json().await.unwrap();
+        assert_eq!(
+            result.pointer(result_path).and_then(Value::as_str),
+            Some(URL)
+        );
+    }
+    let response = request(&h, GEMINI, gemini(json!({}))).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["error"]["kind"], "r2_not_configured");
+    let sent = h.mock.requests.lock().await;
+    assert_eq!(sent.len(), 2);
+    assert!(
+        sent.iter()
+            .all(|req| req.method == "POST" && req.uri == IMAGES)
+    );
+}
+
+#[tokio::test]
+async fn r2_failure_returns_original_url_and_keeps_base64_delivery_strict() {
+    let h = Harness::with_config(vec![], configure_r2).await;
+    for (path, body, expected_status) in [
+        (
+            IMAGES,
+            json!({"model": "seedream-5.5", "prompt": "产品摄影"}),
+            StatusCode::OK,
+        ),
+        (GEMINI, gemini(json!({"output": "url"})), StatusCode::OK),
+        (GEMINI, gemini(json!({})), StatusCode::BAD_GATEWAY),
+    ] {
+        let original_url = mock_transfer(
+            &h,
+            MockReply::status(
+                StatusCode::FORBIDDEN,
+                json!({"error": format!("{KEY} {RESULT_PATH}")}),
+            ),
+        )
+        .await;
+        let response = request(&h, path, body).send().await.unwrap();
+        assert_eq!(response.status(), expected_status);
+        let result: Value = response.json().await.unwrap();
+        if path == IMAGES {
+            assert_eq!(result["data"][0]["url"], original_url);
+        } else if expected_status == StatusCode::OK {
+            assert_eq!(
+                result["candidates"][0]["content"]["parts"][0]["inlineData"],
+                json!({"mimeType": "image/png", "data": original_url})
+            );
+        } else {
+            assert_eq!(result["error"]["stage"], "youzan_nb3_deliver");
+            assert_eq!(result["error"]["kind"], "image_upload_failed");
+            let raw = result.to_string();
+            assert!(!raw.contains(KEY));
+            assert!(!raw.contains("private%2Bsignature"));
+        }
+        let sent = std::mem::take(&mut *h.mock.requests.lock().await);
+        assert_bucket_transfer(&sent);
+    }
+}
+
+#[tokio::test]
+async fn nb3_returns_original_url_when_the_download_times_out() {
+    let h = Harness::with_config(vec![], |cfg| {
+        configure_r2(cfg);
+        cfg.image_fetch_timeout = Duration::from_millis(250);
+    })
+    .await;
+    let original_url = format!("http://{TEST_CDN_HOST}:{}{RESULT_PATH}", h.upstream_port);
+    h.mock.replies.lock().await.extend([
+        MockReply::json(json!({"data": [{"url": original_url}]})),
+        MockReply {
+            status: StatusCode::OK,
+            content_type: "image/png",
+            body: None,
+        },
+    ]);
+    let response = request(&h, GEMINI, gemini(json!({"output": "url"})))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: Value = response.json().await.unwrap();
+    assert_eq!(
+        result["candidates"][0]["content"]["parts"][0]["inlineData"],
+        json!({"mimeType": "image/jpeg", "data": original_url})
+    );
+    let sent = h.mock.requests.lock().await;
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].method, "POST");
+    assert_eq!(sent[0].uri, IMAGES);
+    assert_eq!(sent[1].method, "GET");
+    assert_eq!(sent[1].uri, RESULT_PATH);
+}
+
+#[tokio::test]
+async fn nb3_transfer_deadline_cancels_download_retry_in_both_output_modes() {
+    for (config, expected_status) in [
+        (json!({"output": "url"}), StatusCode::OK),
+        (json!({}), StatusCode::BAD_GATEWAY),
+    ] {
+        let h = Harness::with_config(vec![], |cfg| {
+            configure_r2(cfg);
+            cfg.inline_data_url_background_fetch_total_timeout = Duration::from_secs(2);
+            cfg.youzan_image_transfer_timeout = Duration::from_millis(400);
+        })
+        .await;
+        let original_url = format!("http://{TEST_CDN_HOST}:{}{RESULT_PATH}", h.upstream_port);
+        h.mock.replies.lock().await.extend([
+            MockReply::json(json!({"data": [{"url": original_url}]})),
+            MockReply::status(StatusCode::SERVICE_UNAVAILABLE, json!({})),
+            MockReply::image("image/png", result_png()),
+            MockReply::json(json!({})),
+        ]);
+        let response = request(&h, GEMINI, gemini(config))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected_status);
+        let result: Value = response.json().await.unwrap();
+        if expected_status == StatusCode::OK {
+            assert_eq!(
+                result["candidates"][0]["content"]["parts"][0]["inlineData"]["data"],
+                original_url
+            );
+        } else {
+            assert_eq!(result["error"]["stage"], "youzan_nb3_deliver");
+            assert_eq!(result["error"]["kind"], "image_transfer_timeout");
+        }
+        let sent = h.mock.requests.lock().await;
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].method, "POST");
+        assert_eq!(sent[0].uri, IMAGES);
+        assert_eq!(sent[1].method, "GET");
+        assert_eq!(sent[1].uri, RESULT_PATH);
+    }
 }
 
 #[tokio::test]
@@ -396,10 +641,13 @@ async fn malformed_client_requests_are_not_channel_retries() {
     invalid_modalities["generationConfig"]["responseModalities"] = json!("IMAGE");
     let mut invalid_modality_item = invalid_modalities.clone();
     invalid_modality_item["generationConfig"]["responseModalities"] = json!(["IMAGE", 1]);
+    let mut invalid_thinking = gemini(json!({}));
+    invalid_thinking["generationConfig"]["thinkingConfig"] = json!(false);
     for req in [
         request(&h, GEMINI, invalid_count),
         request(&h, GEMINI, invalid_modalities),
         request(&h, GEMINI, invalid_modality_item),
+        request(&h, GEMINI, invalid_thinking),
         request(
             &h,
             IMAGES,

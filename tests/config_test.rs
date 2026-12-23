@@ -205,6 +205,21 @@ fn background_fetch_wait_timeout_defaults_to_image_fetch_timeout() {
 }
 
 #[test]
+fn youzan_transfer_timeout_follows_image_fetch_timeout_unless_overridden() {
+    let mut env = HashMap::from([("IMAGE_FETCH_TIMEOUT_MS".to_string(), "3456".to_string())]);
+    let cfg = rust_sync_proxy::config::Config::from_env_map(&env).unwrap();
+    assert_eq!(cfg.youzan_image_transfer_timeout, cfg.image_fetch_timeout);
+
+    env.insert("YOUZAN_IMAGE_TRANSFER_TIMEOUT_MS".into(), "1234".into());
+    let cfg = rust_sync_proxy::config::Config::from_env_map(&env).unwrap();
+    assert_eq!(
+        cfg.youzan_image_transfer_timeout,
+        Duration::from_millis(1234)
+    );
+    assert_eq!(cfg.image_fetch_timeout, Duration::from_millis(3456));
+}
+
+#[test]
 fn public_base_url_can_fallback_to_legacy_proxy_prefix() {
     let env = HashMap::from([(
         "PUBLIC_BASE_URL".to_string(),

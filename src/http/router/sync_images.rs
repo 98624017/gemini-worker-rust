@@ -23,6 +23,19 @@ pub(super) async fn forward(
         Protocol::YouzanSeedream => ("youzan-seedream", "youzan_seedream"),
     };
     admin_entry.upstream_mode = mode.into();
+    if matches!(protocol, Protocol::YouzanNb3(OutputMode::Base64))
+        && let Err(error) = delivery::validate_youzan_r2(&state.config)
+    {
+        admin_entry.upstream_stage = format!("{stage}_validate_delivery");
+        return Ok(gemini_proxy_error_response(
+            admin_entry,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "有米图片转存需要配置 R2",
+            "validate_delivery",
+            "r2_not_configured",
+            error.to_string(),
+        ));
+    }
     admin_entry.upstream_stage = format!("{stage}_submit");
     let transparent = body["background"] == "transparent";
     let url = build_upstream_url(&resolved.base_url, "/v1/images/generations", None)

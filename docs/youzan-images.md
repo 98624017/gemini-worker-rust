@@ -9,11 +9,15 @@ New API 的渠道地址填 Worker 地址，密钥按现有格式填 `https://api
 
 两个入口都向有米 `POST /v1/images/generations` 提交一次 JSON，固定 `n=1`、`response_format=url`。文生图省略 `referenceUrls`。图生图保留参考图顺序和链接签名，不下载参考图。每条参考图必须是互不重复的公网 HTTPS 直链，最多 2048 个字符。提示词最多 20000 个字符。
 
+两条渠道都使用完整的有米成品地址下载图片，校验格式后把原图写入 R2。URL 模式优先返回 R2 地址，并按 `PROXY_BUCKET_OUTPUT_URLS` 处理代理前缀。缺少 R2 配置、下载或转存失败及超时时，返回有米的原始签名链接。Base64 模式要求下载和转存都成功，缺少 R2 配置时在生成前返回 503 / `r2_not_configured`。[R2 配置](../README.md#cloudflare-r2)
+
+`YOUZAN_IMAGE_TRANSFER_TIMEOUT_MS` 限制从开始下载到 R2 上传完成的总耗时，包括下载重试等待、图片校验和 Base64 编码。默认跟随 `IMAGE_FETCH_TIMEOUT_MS`（50000 毫秒）。超过总时限时，URL 模式直接返回原链接，Base64 模式返回 502 / `image_transfer_timeout`。
+
 ## 请求与响应
 
 Seedream 的 `n` 和 Gemini 的 `generationConfig.candidateCount`（含 `candidate_count`）都接受 `1` 或 `"1"`。Worker 只向有米发送数字 `n: 1`。Seedream 的 `watermark` 和 `stream` 为 `false`、`"false"`、`0` 或 `"0"` 时直接省略。请求多张、开启水印或流式输出仍返回 503。
 
-Seedream 5.5 使用 AI Work 的普通版请求。Worker 保留提示词原文，将 `size`、`aspect_ratio` 改为 `quality`、`aspectRatio`，按 `reference_images`、`images`、`image` 顺序合并为 `referenceUrls`。客户端从 `data[0].url` 读取成品，沿用 OpenAI 图片代理前缀和兼容用量。
+Seedream 5.5 使用 AI Work 的普通版请求。Worker 保留提示词原文，将 `size`、`aspect_ratio` 改为 `quality`、`aspectRatio`，按 `reference_images`、`images`、`image` 顺序合并为 `referenceUrls`。客户端从 `data[0].url` 读取成品，沿用 OpenAI 兼容用量。
 
 ```json
 {
@@ -27,7 +31,9 @@ Seedream 5.5 使用 AI Work 的普通版请求。Worker 保留提示词原文，
 }
 ```
 
-全能图片 3 使用原生 Gemini 渠道。Worker 将用户文本按顺序换行拼接，读取 `inlineData.data` 或 `fileData.fileUri` 中的参考图链接，将 `imageSize`、`aspectRatio` 转为上游档位和画幅。AI Work 使用 `output=url`，从 `candidates[0].content.parts[0].inlineData.data` 读取成品链接。此模式沿用 `PROXY_SPECIAL_UPSTREAM_URLS` 和公共图片代理前缀。直接调用时省略输出模式会下载成品并返回 Base64，下载不附带渠道密钥。
+全能图片 3 使用原生 Gemini 渠道。Worker 将用户文本按顺序换行拼接，读取 `inlineData.data` 或 `fileData.fileUri` 中的参考图链接，将 `imageSize`、`aspectRatio` 转为上游档位和画幅。AI Work 使用 `output=url`，从 `candidates[0].content.parts[0].inlineData.data` 读取成品链接。省略输出模式时仍会转存，并在同一字段返回 Base64。
+
+仅包含 `thinkingLevel` 或 `thinking_level` 的 `thinkingConfig`（也可写成 `thinking_config`）会在转发时省略。
 
 ```json
 {
@@ -42,11 +48,11 @@ Seedream 5.5 使用 AI Work 的普通版请求。Worker 保留提示词原文，
 }
 ```
 
-两者默认画幅均为 `1:1`，共有画幅为 `1:1`、`4:3`、`3:4`、`16:9`、`9:16`、`3:2`、`2:3`、`21:9`。全能图片 3 还支持 `4:5`、`5:4`、`4:1`、`1:4`、`8:1`、`1:8`。有米返回临时签名链接，收到后应及时下载并保留完整查询参数。
+两者默认画幅均为 `1:1`，共有画幅为 `1:1`、`4:3`、`3:4`、`16:9`、`9:16`、`3:2`、`2:3`、`21:9`。全能图片 3 还支持 `4:5`、`5:4`、`4:1`、`1:4`、`8:1`、`1:8`。
 
 ## New API 重试
 
-不支持的档位、画幅、参考图、透明背景、高清放大、SVG 分层、指定思考强度或多张输出等请求，在提交生成前返回 HTTP 503。错误包含 `error.code=503`、`source=proxy`、`stage=select_upstream`、`kind=unsupported_image_request` 和具体原因。主机级 8K 禁用名单仍优先返回 `upstream_8k_blocked`。缺少提示词、错误的字段类型或相互冲突的别名返回 400。
+不支持的档位、画幅、参考图、透明背景、高清放大、SVG 分层、其他思考选项或多张输出等请求，在提交生成前返回 HTTP 503。错误包含 `error.code=503`、`source=proxy`、`stage=select_upstream`、`kind=unsupported_image_request` 和具体原因。主机级 8K 禁用名单仍优先返回 `upstream_8k_blocked`。缺少提示词、错误的字段类型或相互冲突的别名返回 400。
 
 New API 需保留 503 为可重试状态、设置 `RetryTimes >= 1`，并在同模型同分组的下一档优先级配置支持该请求的备用渠道。固定渠道、重试次数耗尽或亲和策略禁止重试时不会切换。同优先级按权重选择，可能再次选中原渠道。
 

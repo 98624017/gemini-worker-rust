@@ -98,6 +98,10 @@ pub(super) fn nb3(body: &Value, output_mode: OutputMode) -> Result<(Value, Outpu
     {
         return Err(Invalid("generationConfig 和 imageConfig 必须是对象"));
     }
+    let thinking = alias(generation, "thinkingConfig", "thinking_config")?;
+    if !thinking.is_null() && !thinking.is_object() {
+        return Err(Invalid("thinkingConfig 必须是对象"));
+    }
     let count = alias(generation, "candidateCount", "candidate_count")?;
     if !count.is_null() {
         require_single_image(count)?;
@@ -129,9 +133,12 @@ pub(super) fn nb3(body: &Value, output_mode: OutputMode) -> Result<(Value, Outpu
             "response_modalities",
             "candidateCount",
             "candidate_count",
+            "thinkingConfig",
+            "thinking_config",
         ],
-    ) {
-        return Err(Unsupported("不支持指定思考强度或其他额外生成参数"));
+    ) || has_other_fields(thinking, &["thinkingLevel", "thinking_level"])
+    {
+        return Err(Unsupported("不支持该额外生成参数"));
     }
     let (quality, ratio) = nb3_options(config)?;
     let mut refs = Vec::new();

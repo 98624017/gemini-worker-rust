@@ -17,20 +17,20 @@ pub(super) async fn build_response(
             gemini_response(state, body, mode, transparent, upload_ms).await
         }
         Protocol::YouzanNb3(mode) => {
-            youzan_url(body)?;
-            gemini_response(state, body, mode, false, upload_ms)
-                .await
-                .map_err(|mut error| {
-                    if let Some(detail) = error.downcast_mut::<StructuredProxyError>() {
-                        detail.stage = "youzan_nb3_deliver";
-                    }
-                    error
-                })
+            let (mime, data) =
+                deliver_youzan_image(state, body, mode, "youzan_nb3_deliver", upload_ms).await?;
+            Ok(gemini_payload(state, body, vec![image_part(&mime, data)]))
         }
         Protocol::YouzanSeedream => {
-            let image = crate::openai_image::UploadedImage {
-                url: build_openai_image_output_url(&state.config, "direct", youzan_url(body)?),
-            };
+            let (_, url) = deliver_youzan_image(
+                state,
+                body,
+                OutputMode::Url,
+                "youzan_seedream_deliver",
+                upload_ms,
+            )
+            .await?;
+            let image = crate::openai_image::UploadedImage { url };
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -47,14 +47,14 @@ pub(super) async fn build_response(
     }
 }
 
-fn youzan_url(body: &Value) -> Result<&str> {
+fn youzan_url(body: &Value) -> Result<(&str, Url)> {
     body["data"]
         .as_array()
         .filter(|items| items.len() == 1)
         .and_then(|items| items[0]["url"].as_str())
-        .filter(|url| {
-            parse_image_url(url)
-                .is_some_and(|parsed| !crate::image_io::is_forbidden_fetch_target(&parsed))
+        .and_then(|raw| {
+            let url = parse_image_url(raw)?;
+            (!crate::image_io::is_forbidden_fetch_target(&url)).then_some((raw, url))
         })
         .ok_or_else(|| {
             StructuredProxyError::new(
@@ -65,6 +65,89 @@ fn youzan_url(body: &Value) -> Result<&str> {
             )
             .into()
         })
+}
+
+pub(super) fn validate_youzan_r2(config: &Config) -> Result<()> {
+    anyhow::ensure!(
+        config.bucket_provider() == "r2",
+        "有米图片转存需要 OBJECT_STORAGE_PROVIDER=r2"
+    );
+    config.validate_bucket_upload()
+}
+
+async fn deliver_youzan_image(
+    state: &AppState,
+    body: &Value,
+    mode: OutputMode,
+    stage: &'static str,
+    upload_ms: &mut i64,
+) -> Result<(String, String)> {
+    let (source, url) = youzan_url(body)?;
+    let original_mime = || url_mime(&body["data"][0], body, &url);
+    if mode == OutputMode::Url && validate_youzan_r2(&state.config).is_err() {
+        tracing::debug!(stage, kind = "r2_not_configured", "有米图片返回原链接");
+        return Ok((original_mime(), source.to_owned()));
+    }
+
+    let mut upload_started = None;
+    let transfer = async {
+        let bytes = download_image(state, source, stage).await?;
+        let (mime, bytes, inline) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mime = verified_mime(&bytes, false, stage)?;
+            let inline = (mode == OutputMode::Base64)
+                .then(|| base64::engine::general_purpose::STANDARD.encode(&bytes));
+            Ok((mime, bytes, inline))
+        })
+        .await??;
+        upload_started = Some((mime, Instant::now()));
+        let uploaded = state.uploader.upload_bucket_bytes(bytes, mime).await;
+        let uploaded = uploaded.map_err(|error| {
+            StructuredProxyError::new(
+                "转存有米成品图片到 R2 失败",
+                stage,
+                "image_upload_failed",
+                transfer_detail(&error, "R2 failed to store image"),
+            )
+        })?;
+        let data = if let Some(inline) = inline {
+            inline
+        } else {
+            let url =
+                build_openai_image_output_url(&state.config, &uploaded.provider, &uploaded.url);
+            parse_image_url(&url).ok_or_else(|| invalid_url(stage))?;
+            url
+        };
+        Ok((mime.to_owned(), data))
+    };
+    let limit = state.config.youzan_image_transfer_timeout;
+    let stored: Result<_> = tokio::time::timeout(limit, transfer)
+        .await
+        .unwrap_or_else(|_| {
+            Err(StructuredProxyError::new(
+                "有米成品图片转存超时",
+                stage,
+                "image_transfer_timeout",
+                format!("image transfer exceeded {} ms", limit.as_millis()),
+            )
+            .into())
+        });
+    if let Some((_, started)) = upload_started {
+        *upload_ms += started.elapsed().as_millis() as i64;
+    }
+
+    match stored {
+        Err(error) if mode == OutputMode::Url => {
+            let kind = error
+                .downcast_ref::<StructuredProxyError>()
+                .map_or("image_transfer_failed", |error| error.kind);
+            tracing::warn!(stage, kind, "有米图片转存失败，返回原链接");
+            Ok((
+                upload_started.map_or_else(original_mime, |(mime, _)| mime.to_owned()),
+                source.to_owned(),
+            ))
+        }
+        result => result,
+    }
 }
 
 async fn gemini_response(
@@ -104,10 +187,18 @@ async fn gemini_response(
                 url?
             }
         };
-        let mut part = json!({"inlineData": {"mimeType": mime}});
-        part["inlineData"]["data"] = Value::String(data);
-        parts.push(part);
+        parts.push(image_part(&mime, data));
     }
+    Ok(gemini_payload(state, body, parts))
+}
+
+fn image_part(mime: &str, data: String) -> Value {
+    let mut part = json!({"inlineData": {"mimeType": mime}});
+    part["inlineData"]["data"] = Value::String(data);
+    part
+}
+
+fn gemini_payload(state: &AppState, body: &mut Value, parts: Vec<Value>) -> Response {
     let mut payload = json!({
         "candidates": [{"content": {"role": "model"}, "finishReason": "STOP", "safetyRatings": []}],
         "usageMetadata": usage_metadata(body),
@@ -121,7 +212,7 @@ async fn gemini_response(
     if let Some(snapshot) = snapshot {
         response.extensions_mut().insert(snapshot);
     }
-    Ok(response)
+    response
 }
 
 async fn prepare_item(
@@ -134,7 +225,7 @@ async fn prepare_item(
 ) -> Result<(String, PreparedData)> {
     match item {
         OpenAiImageItem::Url(raw) => {
-            let url = parse_image_url(&raw).ok_or_else(invalid_url)?;
+            let url = parse_image_url(&raw).ok_or_else(|| invalid_url("mai_token_nb3_deliver"))?;
             if mode == OutputMode::Url {
                 let mime = url_mime(metadata, body, &url);
                 require_png(transparent, &mime)?;
@@ -144,25 +235,11 @@ async fn prepare_item(
                 } else {
                     raw
                 };
-                parse_image_url(&data).ok_or_else(invalid_url)?;
+                parse_image_url(&data).ok_or_else(|| invalid_url("mai_token_nb3_deliver"))?;
                 return Ok((mime, PreparedData::Ready(data)));
             }
-            let fetched = crate::response_rewrite::fetch_result_image(
-                &state.image_client,
-                state.response_inline_data_fetch_service.as_ref(),
-                &raw,
-            )
-            .await
-            .map_err(|error| {
-                StructuredProxyError::new(
-                    "下载上游成品图片失败",
-                    "mai_token_nb3_download",
-                    "image_download_failed",
-                    transfer_detail(&error, "CDN image download failed"),
-                )
-            })?;
-            let (mime, data) =
-                verified_inline(InlineSource::Download(fetched.bytes), transparent).await?;
+            let bytes = download_image(state, &raw, "mai_token_nb3_download").await?;
+            let (mime, data) = verified_inline(InlineSource::Download(bytes), transparent).await?;
             Ok((mime.into(), PreparedData::Ready(data)))
         }
         OpenAiImageItem::B64Json(encoded) => {
@@ -172,6 +249,24 @@ async fn prepare_item(
             prepare_base64(data_base64, mode, transparent, "decode_data_url").await
         }
     }
+}
+
+async fn download_image(state: &AppState, url: &str, stage: &'static str) -> Result<Bytes> {
+    let fetched = crate::response_rewrite::fetch_result_image(
+        &state.image_client,
+        state.response_inline_data_fetch_service.as_ref(),
+        url,
+    )
+    .await
+    .map_err(|error| {
+        StructuredProxyError::new(
+            "下载上游成品图片失败",
+            stage,
+            "image_download_failed",
+            transfer_detail(&error, "CDN image download failed"),
+        )
+    })?;
+    Ok(fetched.bytes)
 }
 
 pub(in super::super) fn parse_image_url(raw: &str) -> Option<Url> {
@@ -188,10 +283,10 @@ pub(in super::super) fn parse_image_url(raw: &str) -> Option<Url> {
     .then_some(url)
 }
 
-fn invalid_url() -> StructuredProxyError {
+fn invalid_url(stage: &'static str) -> StructuredProxyError {
     StructuredProxyError::new(
         "上游成品图片地址无效",
-        "mai_token_nb3_deliver",
+        stage,
         "invalid_image_url",
         "expected an absolute HTTP(S) image URL without embedded credentials",
     )
@@ -245,7 +340,7 @@ async fn prepare_base64(
     tokio::task::spawn_blocking(move || {
         let (bytes, _) = crate::upload::decode_base64_image_in_place(encoded)
             .map_err(|error| invalid_base64(stage, error))?;
-        let mime = verified_mime(&bytes, transparent)?;
+        let mime = verified_mime(&bytes, transparent, "mai_token_nb3_validate_image")?;
         Ok((mime.into(), PreparedData::Upload(bytes)))
     })
     .await?
@@ -274,21 +369,24 @@ pub(in super::super) async fn verified_inline(
             let decoded = base64::engine::general_purpose::STANDARD
                 .decode(&encoded)
                 .map_err(|error| invalid_base64(stage, error))?;
-            Ok((verified_mime(&decoded, transparent)?, encoded))
+            Ok((
+                verified_mime(&decoded, transparent, "mai_token_nb3_validate_image")?,
+                encoded,
+            ))
         }
         InlineSource::Download(bytes) => Ok((
-            verified_mime(&bytes, transparent)?,
+            verified_mime(&bytes, transparent, "mai_token_nb3_validate_image")?,
             base64::engine::general_purpose::STANDARD.encode(bytes),
         )),
     })
     .await?
 }
 
-fn verified_mime(bytes: &[u8], transparent: bool) -> Result<&'static str> {
+fn verified_mime(bytes: &[u8], transparent: bool, stage: &'static str) -> Result<&'static str> {
     let invalid_image = || {
         StructuredProxyError::new(
             "上游成品数据不是可解码的图片",
-            "mai_token_nb3_validate_image",
+            stage,
             "invalid_image",
             "invalid or unsupported image bytes",
         )
@@ -312,9 +410,9 @@ async fn upload(state: &AppState, bytes: Bytes, mime: &str) -> Result<String> {
                 transfer_detail(&error, "configured image host failed to store image"),
             )
         })?;
-    parse_image_url(&uploaded.url).ok_or_else(invalid_url)?;
+    parse_image_url(&uploaded.url).ok_or_else(|| invalid_url("mai_token_nb3_deliver"))?;
     let url = build_openai_image_output_url(&state.config, &uploaded.provider, &uploaded.url);
-    parse_image_url(&url).ok_or_else(invalid_url)?;
+    parse_image_url(&url).ok_or_else(|| invalid_url("mai_token_nb3_deliver"))?;
     Ok(url)
 }
 

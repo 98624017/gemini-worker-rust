@@ -123,6 +123,8 @@ export MALLOC_CONF="background_thread:true,dirty_decay_ms:100,muzzy_decay_ms:100
   非空时启用 admin 路由并要求 Basic Auth
 - `IMAGE_FETCH_TIMEOUT_MS`
   请求侧图片抓取超时；默认 `50000`
+- `YOUZAN_IMAGE_TRANSFER_TIMEOUT_MS`
+  有米成图下载、校验和 R2 上传共用的总时限，默认跟随 `IMAGE_FETCH_TIMEOUT_MS`。超时后 URL 模式返回有米原链接，Base64 模式返回错误。
 - `IMAGE_TLS_HANDSHAKE_TIMEOUT_MS`
   默认 `15000`
 - `IMAGE_FETCH_INSECURE_SKIP_VERIFY`
