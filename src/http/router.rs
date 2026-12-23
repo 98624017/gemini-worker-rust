@@ -1864,7 +1864,7 @@ async fn forward_openai_image_request(
     deadline: tokio::time::Instant,
     state: AppState,
     resolved: ResolvedUpstream,
-    request_body: Value,
+    mut request_body: Value,
     request_query: Option<String>,
     request_log: RequestLogSnapshot,
     block_cache_key: Option<UpstreamBlockCacheKey>,
@@ -1964,6 +1964,9 @@ async fn forward_openai_image_request(
         return Ok((response, admin_entry));
     }
 
+    if provider.kind() == ProviderKind::MaiToken {
+        crate::mai_token::upgrade_direct_office_request(&mut request_body);
+    }
     let request_upstream = admin_enabled.then(|| admin::sanitize_json_value_for_log(&request_body));
 
     match provider.kind() {

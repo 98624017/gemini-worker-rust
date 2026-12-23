@@ -17,7 +17,7 @@ const OFFICE_UPSTREAM_MODEL: &str = "doubao-seedream-5.5";
 const OFFICE_MAX_PROMPT_CHARS: usize = 5000;
 const OFFICE_MAX_EDGE: u32 = 8192;
 const OFFICE_MAX_PIXELS: u64 = 16_777_216;
-const OFFICE_1K_MAX_PIXELS: u64 = 2_610_000;
+const OFFICE_1_5K_MAX_PIXELS: u64 = 2_610_000;
 const OFFICE_2K_MAX_PIXELS: u64 = 6_000_000;
 const OFFICE_MAX_ASPECT_RATIO: u32 = 16;
 const OFFICE_ALLOWED_RATIOS: [&str; 8] =
@@ -472,14 +472,30 @@ fn parse_office_completed_urls(object: &Map<String, Value>) -> Result<Vec<String
     Err(protocol_error("completed 状态缺少非空图片 URL"))
 }
 
+fn upgrade_legacy_office_tier(raw: &str) -> Option<&'static str> {
+    raw.trim().eq_ignore_ascii_case("1K").then_some("1.5K")
+}
+
+pub(crate) fn upgrade_direct_office_request(body: &mut Value) {
+    if body["model"] != OFFICE_UPSTREAM_MODEL {
+        return;
+    }
+    for field in ["size", "resolution", "output_resolution"] {
+        if let Some(Value::String(raw)) = body.get_mut(field)
+            && let Some(tier) = upgrade_legacy_office_tier(raw)
+        {
+            *raw = tier.to_string();
+        }
+    }
+}
+
 fn normalize_office_tier(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "1k" => Some("1K"),
         "1.5k" => Some("1.5K"),
         "2k" => Some("2K"),
         "3k" => Some("3K"),
         "auto" => Some("auto"),
-        _ => None,
+        _ => upgrade_legacy_office_tier(raw),
     }
 }
 
@@ -583,8 +599,8 @@ fn parse_office_pixel_size(raw: &str) -> Result<Option<(u32, u32)>> {
 fn pixel_tier_matches_resolution(pixels: u64, resolution: &str) -> bool {
     match resolution {
         "auto" => true,
-        "1K" | "1.5K" => pixels <= OFFICE_1K_MAX_PIXELS,
-        "2K" => pixels > OFFICE_1K_MAX_PIXELS && pixels <= OFFICE_2K_MAX_PIXELS,
+        "1.5K" => pixels <= OFFICE_1_5K_MAX_PIXELS,
+        "2K" => pixels > OFFICE_1_5K_MAX_PIXELS && pixels <= OFFICE_2K_MAX_PIXELS,
         "3K" => pixels > OFFICE_2K_MAX_PIXELS,
         _ => false,
     }
@@ -726,7 +742,7 @@ mod office_tests {
 
     #[test]
     fn rewrites_tier_plus_aspect_ratio_and_rejects_conflicts() {
-        for tier in ["1K", "1.5K", "2K", "3K"] {
+        for (tier, expected) in [("1K", "1.5K"), ("1.5K", "1.5K"), ("2K", "2K"), ("3K", "3K")] {
             for ratio in OFFICE_ALLOWED_RATIOS {
                 let ok = build_office_request_body(&json!({
                     "model": "seedream-5.5-office",
@@ -736,7 +752,7 @@ mod office_tests {
                 }))
                 .unwrap();
                 assert_eq!(ok["size"], ratio);
-                assert_eq!(ok["resolution"], tier);
+                assert_eq!(ok["resolution"], expected);
             }
         }
 
@@ -774,6 +790,29 @@ mod office_tests {
                 "expected error for {bad_size}"
             );
         }
+    }
+
+    #[test]
+    fn normalizes_legacy_office_tiers_before_checking_conflicts() {
+        for field in ["size", "resolution", "output_resolution"] {
+            let mut body = json!({"model": OFFICE_INPUT_MODEL, "prompt": "coffee cup"});
+            body[field] = json!(" 1k ");
+            let request = build_office_request_body(&body).unwrap();
+            assert_eq!(request["size"], "1.5K");
+            assert!(request.get("resolution").is_none());
+        }
+
+        let mut body = json!({
+            "model": OFFICE_INPUT_MODEL, "prompt": "coffee cup",
+            "size": "1K", "resolution": "1.5K", "output_resolution": "1K"
+        });
+        assert_eq!(build_office_request_body(&body).unwrap()["size"], "1.5K");
+        body["size"] = json!("1920x1080");
+        let pixels = build_office_request_body(&body).unwrap();
+        assert_eq!(pixels["size"], "1920x1080");
+        assert!(pixels.get("resolution").is_none());
+        body["resolution"] = json!("2K");
+        assert!(build_office_request_body(&body).is_err());
     }
 
     #[test]

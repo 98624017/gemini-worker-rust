@@ -31,6 +31,7 @@ struct CapturedRequest {
     uri: String,
     headers: HeaderMap,
     body: Value,
+    put_body: Option<Bytes>,
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +149,12 @@ impl Harness {
             .unwrap();
         let image_client = reqwest::Client::builder()
             .no_proxy()
+            .timeout(config.image_fetch_timeout)
+            .resolve(TEST_CDN_HOST, upstream_addr)
+            .build()
+            .unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
             .resolve(TEST_CDN_HOST, upstream_addr)
             .build()
             .unwrap();
@@ -155,7 +162,7 @@ impl Harness {
             config: Arc::new(config.clone()),
             upstream_client,
             image_client: image_client.clone(),
-            uploader: Arc::new(Uploader::new(image_client.clone(), config.clone())),
+            uploader: Arc::new(Uploader::new(client.clone(), config.clone())),
             admin: Some(Arc::new(AdminState::new("admin-test".to_string()))),
             request_inline_data_fetch_service: InlineDataUrlFetchService::from_config(
                 &config,
@@ -163,7 +170,12 @@ impl Harness {
                 crate::image_io::REQUEST_MAX_IMAGE_BYTES,
                 false,
             ),
-            response_inline_data_fetch_service: None,
+            response_inline_data_fetch_service: InlineDataUrlFetchService::from_response_config(
+                &config,
+                image_client.clone(),
+                crate::image_io::DEFAULT_MAX_IMAGE_BYTES,
+                false,
+            ),
             blob_runtime: Arc::new(crate::test_blob_runtime(1024)),
             upstream_block_cache: UpstreamBlockCache::new(
                 config.upstream_block_cache_ttl,
@@ -190,7 +202,7 @@ impl Harness {
         Self {
             base_url: format!("http://{downstream_addr}"),
             upstream_port: upstream_addr.port(),
-            client: image_client,
+            client,
             mock,
             servers: vec![upstream_server, downstream_server],
         }
@@ -233,6 +245,7 @@ async fn mock_upstream(State(mock): State<MockState>, request: Request) -> Respo
         uri: parts.uri.to_string(),
         headers: parts.headers,
         body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+        put_body: (parts.method == axum::http::Method::PUT).then_some(body),
     };
     mock.requests.lock().await.push(captured);
     let reply = mock.replies.lock().await.pop_front().unwrap_or_else(|| {
@@ -926,6 +939,38 @@ async fn mai_office_accepts_synchronous_completion_without_polling() {
     assert_eq!(requests[0].body["size"], "1:1");
     assert_eq!(requests[0].body["resolution"], "3K");
     assert!(requests[0].body.get("aspect_ratio").is_none());
+}
+
+#[tokio::test]
+async fn mai_office_upgrades_legacy_1k_only_for_the_target_host_and_model() {
+    let reply = MockReply::json(json!({"data": [{"url": "https://img.example/office.png"}]}));
+    let harness = Harness::new(vec![reply; 4]).await;
+    let other_host = harness.other_host_token();
+    for (token, model, size, expected) in [
+        ("selected-key", "seedream-5.5-office", "1K", "1.5K"),
+        ("selected-key", "doubao-seedream-5.5", "16:9", "1.5K"),
+        (&other_host, "doubao-seedream-5.5", "16:9", "1K"),
+        ("selected-key", "doubao-seedream-5.5-preview", "16:9", "1K"),
+    ] {
+        let mut body = json!({"model": model, "prompt": "1K", "size": size});
+        if size == "1K" {
+            body["aspect_ratio"] = json!("16:9");
+        } else {
+            body["resolution"] = json!("1K");
+        }
+        let response = harness
+            .request(body)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let requests = harness.mock.requests.lock().await;
+        let sent = &requests.last().unwrap().body;
+        assert_eq!(sent["size"], "16:9");
+        assert_eq!(sent["resolution"], expected, "{model}");
+        assert_eq!(sent["prompt"], "1K");
+    }
 }
 
 #[tokio::test]

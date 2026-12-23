@@ -75,6 +75,7 @@ NewAPI 按下表选取对应的 `baseUrl|apiKey` 渠道。MAI 保留客户端模
 
 | 用户选择 | 上游地址 | 客户端模型及尺寸 | 代理发送给上游 |
 | --- | --- | --- | --- |
+| 旧版 1K 预设 | `https://api.mai-token.com` | `seedream-5.5-office`、`size: "1K"`、`aspect_ratio: "16:9"` | `doubao-seedream-5.5`、`size: "16:9"`、`resolution: "1.5K"` |
 | 固定预设 | `https://api.mai-token.com` | `seedream-5.5-office`、`size: "3K"`、`aspect_ratio: "16:9"` | `doubao-seedream-5.5`、`size: "16:9"`、`resolution: "3K"` |
 | 旧版像素请求 | `https://api.mai-token.com` | `seedream-5.5-office`、`size: "2048x2048"` | 保留原有像素写法，不自动换渠道 |
 | 自定义尺寸 | `https://api.mikoto.vip` | `seedream-5.5-office-size`、`size: "750x8000"` | NewAPI 映射的模型、`size: "750x8000"` |
@@ -82,7 +83,9 @@ NewAPI 按下表选取对应的 `baseUrl|apiKey` 渠道。MAI 保留客户端模
 
 ### MAI 固定预设
 
-新客户端用 `1K`、`2K` 或 `3K` 配合下列八种固定比例。旧客户端传入的像素尺寸仍按原规则校验并转发，MAI 实际出图可能与非预设尺寸不一致。
+新客户端用 `1.5K`、`2K` 或 `3K` 配合下列八种固定比例。MAI 的 `doubao-seedream-5.5` 不支持 `1K`，代理在校验档位冲突前将旧客户端传入的 `1K` 统一视为 `1.5K`。旧客户端传入的像素尺寸仍按原规则校验并转发，MAI 实际出图可能与非预设尺寸不一致。
+
+直接向该渠道提交 `doubao-seedream-5.5` 时，代理也会将 `size`、`resolution` 或 `output_resolution` 中的 `1K` 改写为 `1.5K`，保留原有的直通转发方式。
 
 | 字段 | 合同 |
 | --- | --- |
